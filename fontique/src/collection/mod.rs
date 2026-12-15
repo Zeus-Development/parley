@@ -21,12 +21,17 @@ use super::{
     generic::GenericFamilyMap,
     source::{SourceId, SourceInfo, SourceKind},
 };
+// VIPER-PATCH(lazy-generic-families)
+#[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+use super::generic::{COUNT, FamilyVec};
 use crate::{AtomicCounter, CounterInt};
 use alloc::{string::String, sync::Arc, vec::Vec};
 use hashbrown::HashMap;
 use read_fonts::types::NameId;
 #[cfg(feature = "std")]
 use std::path::Path;
+#[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+use std::sync::OnceLock;
 #[cfg(feature = "std")]
 use std::sync::{Mutex, atomic::Ordering};
 
@@ -147,6 +152,37 @@ impl Collection {
         family: GenericFamily,
     ) -> impl Iterator<Item = FamilyId> + '_ + Clone {
         self.inner.generic_families(family)
+    }
+
+    // VIPER-PATCH(local-name-index)
+    /// Returns the system fonts one of whose full names (in any language)
+    /// or whose PostScript name is `name`, compared ASCII
+    /// case-insensitively, each with its family, as [`Collection::family`]
+    /// lists them. Registered fonts are not included.
+    ///
+    /// The faces come from a name index the system backend reads once, so
+    /// no family is sorted and only the matching faces' files are opened.
+    /// Returns `None` when the backend keeps no such index (every backend
+    /// but fontconfig's), or when the index can't tell which family lists a
+    /// matching face: the caller then searches the families itself.
+    pub fn local_fonts(&mut self, name: &str) -> Option<Vec<(FamilyId, FontInfo)>> {
+        self.inner.local_fonts(name)
+    }
+
+    // VIPER-PATCH(lazy-generic-families)
+    /// How many generic families of the system fonts have been sorted so
+    /// far (fontconfig sorts each at its first use), for tests.
+    #[doc(hidden)]
+    pub fn sorted_generic_families(&self) -> usize {
+        #[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+        if let Some(system) = &self.inner.system {
+            return system
+                .lazy_generic_families
+                .iter()
+                .filter(|families| families.get().is_some())
+                .count();
+        }
+        0
     }
 
     /// Replaces the set of family identifiers associated with the given generic
@@ -367,6 +403,17 @@ impl Inner {
         }
     }
 
+    // VIPER-PATCH(local-name-index)
+    /// Returns the system fonts `name` names ([`Collection::local_fonts`]).
+    pub fn local_fonts(&mut self, name: &str) -> Option<Vec<(FamilyId, FontInfo)>> {
+        #[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+        if let Some(system) = &self.system {
+            return system.fonts.lock().unwrap().local_fonts(name);
+        }
+        let _ = name;
+        None
+    }
+
     /// Returns an iterator over the family identifiers for the given
     /// generic family.
     pub fn generic_families(
@@ -379,7 +426,7 @@ impl Inner {
             system: self
                 .system
                 .as_ref()
-                .map(|sys| sys.generic_families.get(family).iter().copied()),
+                .map(|sys| sys.generic_families(family).iter().copied()),
         }
     }
 
@@ -672,6 +719,12 @@ struct System {
     fonts: Arc<Mutex<SystemFonts>>,
     family_names: Arc<FamilyNameMap>,
     generic_families: Arc<GenericFamilyMap>,
+    // VIPER-PATCH(lazy-generic-families)
+    /// Each generic family's families, sorted by fontconfig the first time
+    /// it is asked for (fontconfig's backend leaves `generic_families`
+    /// empty).
+    #[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+    lazy_generic_families: Arc<[OnceLock<FamilyVec>; COUNT]>,
 }
 
 impl System {
@@ -686,7 +739,18 @@ impl System {
             fonts,
             family_names,
             generic_families,
+            #[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+            lazy_generic_families: Arc::new(core::array::from_fn(|_| OnceLock::new())),
         }
+    }
+
+    /// The families of the generic family `family`.
+    fn generic_families(&self, family: GenericFamily) -> &[FamilyId] {
+        #[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+        if let Some(families) = self.lazy_generic_families.get(family as usize) {
+            return families.get_or_init(|| self.fonts.lock().unwrap().generic_family(family));
+        }
+        self.generic_families.get(family)
     }
 }
 

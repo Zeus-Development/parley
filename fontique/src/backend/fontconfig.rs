@@ -20,7 +20,10 @@ use fontconfig_sys::{
     FcChar8, FcCharSet, FcConfig, FcFontSet, FcLangSet, FcMatchKind, FcMatchPattern, FcPattern,
     FcResult, FcResultMatch, FcResultNoId, FcResultNoMatch, FcResultOutOfMemory,
     FcResultTypeMismatch, FcSetSystem,
-    constants::{FC_CHARSET, FC_FAMILY, FC_FILE, FC_INDEX, FC_LANG, FC_SLANT, FC_WEIGHT, FC_WIDTH},
+    constants::{
+        FC_CHARSET, FC_FAMILY, FC_FILE, FC_FULLNAME, FC_INDEX, FC_LANG, FC_POSTSCRIPT_NAME,
+        FC_SLANT, FC_WEIGHT, FC_WIDTH,
+    },
     ffi_dispatch,
 };
 #[cfg(not(feature = "fontconfig-dlopen"))]
@@ -33,6 +36,8 @@ use fontconfig_sys::{
     FcPatternGetInteger, FcPatternGetString, FcPatternReference, FcStrFree,
 };
 
+// VIPER-PATCH(local-name-index): the name index's keys and lookups.
+use alloc::{boxed::Box, vec::Vec};
 use hashbrown::{HashMap, HashSet, hash_map::Entry};
 use smallvec::SmallVec;
 
@@ -40,7 +45,7 @@ use crate::{
     FallbackKey, FamilyId, FamilyInfo, FontInfo, FontStyle, FontWeight, FontWidth,
     FromFontconfig as _, GenericFamily, Script, ScriptExt,
     family_name::{FamilyName, FamilyNameMap},
-    generic::GenericFamilyMap,
+    generic::{FamilyVec, GenericFamilyMap},
     source::SourcePathMap,
 };
 
@@ -279,6 +284,17 @@ impl FontSet<'_> {
             i: 0,
             font_set: self,
         }
+    }
+
+    // VIPER-PATCH(local-name-index)
+    /// The pattern at `index` in the set, if there is one.
+    fn get(&self, index: usize) -> Option<Pattern> {
+        let font_set = self.inner.as_ptr();
+        if index >= unsafe { (*font_set).nfont }.try_into().ok()? {
+            return None;
+        }
+        let pattern: *mut FcPattern = unsafe { *(*font_set).fonts.add(index) };
+        unsafe { Pattern::from_raw(pattern, Ownership::Fontconfig) }
     }
 }
 
@@ -596,9 +612,56 @@ pub(crate) struct SystemFonts {
     family_map: HashMap<FamilyId, Option<FamilyInfo>>,
     config: Option<Config>,
     script_charsets: ScriptCharSetMap,
+    // VIPER-PATCH(local-name-index)
+    /// Every face's full names (all languages) and PostScript name, ASCII
+    /// lowercased, to the indices of the faces in the system font set that
+    /// carry it, in set order. Read from fontconfig's cache at the first
+    /// [`SystemFonts::local_fonts`].
+    local_names: Option<HashMap<Box<str>, SmallVec<[u32; 1]>>>,
 }
 
 unsafe impl Send for SystemFonts {}
+
+// VIPER-PATCH(local-name-index)
+/// The system font set of `config`, owned by `config`.
+fn system_font_set(config: &Config) -> Option<FontSet<'_>> {
+    // See `SystemFonts::new` on this call's thread safety.
+    unsafe {
+        FontSet::from_raw(
+            ffi_dispatch!(
+                feature = "fontconfig-dlopen",
+                LIB,
+                FcConfigGetFonts,
+                config.inner.as_ptr(),
+                FcSetSystem
+            ),
+            Ownership::Fontconfig,
+        )
+    }
+}
+
+/// The name index of [`SystemFonts::local_names`], read from `config`'s
+/// system font set: no font file is opened.
+fn local_name_index(config: &Config) -> HashMap<Box<str>, SmallVec<[u32; 1]>> {
+    let mut index: HashMap<Box<str>, SmallVec<[u32; 1]>> = HashMap::new();
+    let Some(font_set) = system_font_set(config) else {
+        return index;
+    };
+    for (face, pattern) in font_set.iter().enumerate() {
+        let Ok(face) = u32::try_from(face) else {
+            break;
+        };
+        let full_names = (0..).map_while(|n| pattern.get_string(FC_FULLNAME, n).ok());
+        let postscript = pattern.get_string(FC_POSTSCRIPT_NAME, 0).ok();
+        for name in full_names.chain(postscript) {
+            let faces = index.entry(name.to_ascii_lowercase().into()).or_default();
+            if faces.last() != Some(&face) {
+                faces.push(face);
+            }
+        }
+    }
+    index
+}
 
 impl SystemFonts {
     pub(crate) fn new() -> Self {
@@ -672,57 +735,15 @@ impl SystemFonts {
             }
         }
 
-        // Populate the generic family map.
-        let mut generic_families = GenericFamilyMap::default();
-        for (generic_family, name) in GENERIC_FAMILY_NAMES.iter().copied() {
-            let mut pattern = Pattern::new().unwrap();
-            pattern.add_string(FC_FAMILY, name);
-            // TODO: do we need FcConfigSetDefaultSubstitute?
-
-            config.substitute(&mut pattern, FcMatchPattern);
-
-            // We enable the "trim" option here which ignores later fonts if
-            // they provide no new Unicode coverage. On error this generic
-            // family simply has no members; in particular `font_sort` errors
-            // with `NoMatch` when there are no fonts to sort at all (e.g. a
-            // fontconfig configuration exposing an empty system font set).
-            let Ok(font_set) = config.font_sort(&pattern, true) else {
-                continue;
-            };
-
-            // There are a lot of duplicate font families in the substituted
-            // pattern. Keep track of which ones have already been added to the
-            // list.
-            let mut added_families = HashSet::new();
-
-            generic_families.append(
-                generic_family,
-                font_set.iter().filter_map(|font| {
-                    // Not sure if FcFontRenderPrepare performs any substitutions
-                    // relevant to fallback family name matching, but it's a good
-                    // idea to call it just in case.
-                    let font = config.font_render_prepare(&pattern, &font)?;
-                    // Generic families can have more than one name, but the only
-                    // one we care about is the first one.
-                    let name = font.get_string(FC_FAMILY, 0).ok()?;
-                    let family_name = name_map.get(name.as_ref())?;
-
-                    if !added_families.insert(family_name.id()) {
-                        return None;
-                    }
-
-                    Some(family_name.id())
-                }),
-            );
-        }
-
         Self {
             name_map: Arc::new(name_map),
-            generic_families: Arc::new(generic_families),
+            // VIPER-PATCH(lazy-generic-families): sorted at first use.
+            generic_families: Arc::new(GenericFamilyMap::default()),
             source_cache: SourcePathMap::default(),
             family_map: HashMap::default(),
             config: Some(config),
             script_charsets: ScriptCharSetMap::default(),
+            local_names: None,
         }
     }
 
@@ -769,6 +790,133 @@ impl SystemFonts {
 }
 
 impl SystemFonts {
+    // VIPER-PATCH(lazy-generic-families): moved here from `SystemFonts::new`.
+    /// The families of `generic`, sorted the first time it is asked for
+    /// rather than when the collection is made.
+    pub(crate) fn generic_family(&mut self, generic: GenericFamily) -> FamilyVec {
+        let mut families = FamilyVec::new();
+        let Some(config) = self.config.as_ref() else {
+            return families;
+        };
+        let Some((_, name)) = GENERIC_FAMILY_NAMES.iter().find(|(g, _)| *g == generic) else {
+            return families;
+        };
+        let Some(mut pattern) = Pattern::new() else {
+            return families;
+        };
+        pattern.add_string(FC_FAMILY, name);
+        // TODO: do we need FcConfigSetDefaultSubstitute?
+
+        config.substitute(&mut pattern, FcMatchPattern);
+
+        // We enable the "trim" option here which ignores later fonts if
+        // they provide no new Unicode coverage. On error this generic
+        // family simply has no members; in particular `font_sort` errors
+        // with `NoMatch` when there are no fonts to sort at all (e.g. a
+        // fontconfig configuration exposing an empty system font set).
+        let Ok(font_set) = config.font_sort(&pattern, true) else {
+            return families;
+        };
+
+        // There are a lot of duplicate font families in the substituted
+        // pattern. Keep track of which ones have already been added to the
+        // list.
+        let mut added_families = HashSet::new();
+
+        families.extend(font_set.iter().filter_map(|font| {
+            // Not sure if FcFontRenderPrepare performs any substitutions
+            // relevant to fallback family name matching, but it's a good
+            // idea to call it just in case.
+            let font = config.font_render_prepare(&pattern, &font)?;
+            // Generic families can have more than one name, but the only
+            // one we care about is the first one.
+            let name = font.get_string(FC_FAMILY, 0).ok()?;
+            let family_name = self.name_map.get(name.as_ref())?;
+
+            if !added_families.insert(family_name.id()) {
+                return None;
+            }
+
+            Some(family_name.id())
+        }));
+        families
+    }
+
+    // VIPER-PATCH(local-name-index)
+    /// The faces one of whose full names or whose PostScript name is
+    /// `name`, ASCII case-insensitively, in system font set order, each with
+    /// its family and as [`SystemFonts::family`] gives it: found in the name
+    /// index, with no family sorted and only these faces' files opened.
+    ///
+    /// `None` when a face found would not be listed in its own family, so
+    /// the index can't say which family gives it.
+    pub(crate) fn local_fonts(&mut self, name: &str) -> Option<Vec<(FamilyId, FontInfo)>> {
+        let Some(config) = self.config.clone() else {
+            return Some(Vec::new());
+        };
+        let local_names = (self.local_names).get_or_insert_with(|| local_name_index(&config));
+        let Some(faces) = local_names.get(name.to_ascii_lowercase().as_str()).cloned() else {
+            return Some(Vec::new());
+        };
+        let font_set = system_font_set(&config)?;
+        let mut fonts = Vec::new();
+        for face in faces {
+            let font = font_set.get(usize::try_from(face).ok()?)?;
+            fonts.extend(self.local_font(&config, &font)?);
+        }
+        Some(fonts)
+    }
+
+    /// The face of `font` and its family, prepared as
+    /// [`SystemFonts::family`] prepares it for that family; `None` when the
+    /// prepared face names another family. The inner `None`: a face whose
+    /// file doesn't parse, which no family lists either.
+    fn local_font(
+        &mut self,
+        config: &Config,
+        font: &Pattern,
+    ) -> Option<Option<(FamilyId, FontInfo)>> {
+        let family = font.get_string(FC_FAMILY, 0).ok()?;
+        let name = self.name_map.get(family.as_ref())?.clone();
+        let mut pattern = Pattern::new()?;
+        pattern.add_string(FC_FAMILY, CString::new(name.name()).ok()?.as_c_str());
+        config.substitute(&mut pattern, FcMatchPattern);
+        let font = config.font_render_prepare(&pattern, font)?;
+        if font.get_string(FC_FAMILY, 0).ok()? != name.name() {
+            return None;
+        }
+        Some(Self::font_info(&mut self.source_cache, &font).map(|info| (name.id(), info)))
+    }
+
+    // VIPER-PATCH(local-name-index): `family_uncached`'s closure, shared.
+    /// The face of a prepared pattern `font`, its file's source from
+    /// `source_cache`.
+    fn font_info(source_cache: &mut SourcePathMap, font: &Pattern) -> Option<FontInfo> {
+        let path = font.get_c_string(FC_FILE, 0).ok()?;
+        // This part is Unix-specific. Sorry, Windows fontconfig user.
+        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+        let source_info = source_cache.get_or_insert(path);
+
+        let weight = font
+            .get_int(FC_WEIGHT, 0)
+            .map(FontWeight::from_fontconfig)
+            .unwrap_or_default();
+        let width = font
+            .get_int(FC_WIDTH, 0)
+            .map(FontWidth::from_fontconfig)
+            .unwrap_or_default();
+        let style = font
+            .get_int(FC_SLANT, 0)
+            .map(FontStyle::from_fontconfig)
+            .unwrap_or_default();
+        let index = font.get_int(FC_INDEX, 0).map_or(0, |idx| idx.max(0) as u32);
+
+        let mut font_info = FontInfo::from_source(source_info, index)?;
+        // TODO(valadaptive): does this do anything anymore?
+        font_info.maybe_override_attributes(width, style, weight);
+        Some(font_info)
+    }
+
     fn family_uncached(&mut self, id: FamilyId) -> Option<FamilyInfo> {
         let config = self.config.as_ref()?;
         let name = self.name_map.get_by_id(id).cloned()?;
@@ -795,31 +943,7 @@ impl SystemFonts {
                 break;
             }
 
-            if let Some(font_info) = (|| {
-                let path = font.get_c_string(FC_FILE, 0).ok()?;
-                // This part is Unix-specific. Sorry, Windows fontconfig user.
-                let path = Path::new(OsStr::from_bytes(path.to_bytes()));
-                let source_info = self.source_cache.get_or_insert(path);
-
-                let weight = font
-                    .get_int(FC_WEIGHT, 0)
-                    .map(FontWeight::from_fontconfig)
-                    .unwrap_or_default();
-                let width = font
-                    .get_int(FC_WIDTH, 0)
-                    .map(FontWidth::from_fontconfig)
-                    .unwrap_or_default();
-                let style = font
-                    .get_int(FC_SLANT, 0)
-                    .map(FontStyle::from_fontconfig)
-                    .unwrap_or_default();
-                let index = font.get_int(FC_INDEX, 0).map_or(0, |idx| idx.max(0) as u32);
-
-                let mut font_info = FontInfo::from_source(source_info, index)?;
-                // TODO(valadaptive): does this do anything anymore?
-                font_info.maybe_override_attributes(width, style, weight);
-                Some(font_info)
-            })() {
+            if let Some(font_info) = Self::font_info(&mut self.source_cache, &font) {
                 font_infos.push(font_info);
             }
         }

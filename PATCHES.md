@@ -1,0 +1,72 @@
+# Viper's parley fork: patch ledger
+
+This repository is a fork of [parley](https://github.com/linebender/parley)
+kept by the Viper project, for its `fontique` crate. Its `viper/*` branches
+carry a small set of patches on top of exact release commits; `main` and
+every other branch are not Viper's and follow their own history. Viper
+builds `fontique` from one exact commit of a `viper/*` branch, through a
+Cargo `[patch.crates-io]` entry; parley's other crates stay on crates.io.
+
+This file is the canonical ledger of those patches. Viper's own record of
+the fork (how the pin moves, the gate step that checks it, the cargo-deny
+source and the licence obligations) is its ADR 0019, "Local text".
+
+Base: 6e1143dda817360dd3a2a64f9133c6e5dfabd881
+Branch: viper/fontique-0.12.0
+
+## Rules
+
+- **Branches.** One long-lived branch per fontique release,
+  `viper/fontique-<version>`, created at the commit the crates.io package
+  names (`6e1143dda8`, the `v0.12.0` tag, for fontique 0.12.0). A `viper/*`
+  branch is never force-pushed, and never deleted while any Viper revision
+  pins a commit on it.
+- **Markers.** Every changed hunk carries `VIPER-PATCH(<id>)` in a comment,
+  with `<id>` matching `[a-z0-9-]+` and naming a row of the ledger below.
+  Every file that differs from the base, apart from this one, carries a
+  marker. Viper's gate step `fontique-fork` fails when the marker ids in
+  the pinned commit differ from the ledger ids, or when a changed file
+  carries no marker.
+- **Commits.** Each commit's message starts with the markers of the patches
+  it carries. The two first patches change the same functions of the same
+  files, so they came in one commit.
+- **Upstream.** Each patch is a change of Viper's own. linebender's LLM
+  policy (https://linebender.org/wiki/llm-policy/) asks for reports and
+  descriptions in a person's own words, so their reports wait for one; the
+  ledger says so until a report exists. A patch is dropped when a crates.io
+  release has the change (or upstream's own equivalent): the next branch,
+  `viper/fontique-<version>`, starts from that release with only the
+  patches still needed, and the fork goes with the last of them.
+- **Licences.** fontique is Apache-2.0 OR MIT (`LICENSE-APACHE`,
+  `LICENSE-MIT`). The patched files keep their notices and stay available
+  under both here; the licence files are unchanged.
+
+## Ledger
+
+| Id | Upstream | Files | Viper proof |
+|---|---|---|---|
+| local-name-index | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs` | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
+| lazy-generic-families | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs`, `fontique/src/generic.rs` | `viper-text` `fontique_fork::generic_families_are_sorted_at_first_use` |
+
+## local-name-index
+
+`Collection::local_fonts(name)` returns the system faces one of whose full
+names (any language) or whose PostScript name is `name`, compared ASCII
+case-insensitively, each with its family and as `Collection::family` lists
+it. On fontconfig the names come from an index read once from fontconfig's
+cache (`FC_FULLNAME`, every value, and `FC_POSTSCRIPT_NAME`), at the first
+call: no family is sorted and only the matching faces' files are opened.
+A caller matching CSS's `local()` would otherwise sort every family and
+open every face to read its names. It returns `None` on the other backends,
+and when a matching face's prepared pattern names another family, so the
+caller can search the families itself.
+
+## lazy-generic-families
+
+fontconfig's `SystemFonts::new` sorted every generic family (`FcFontSort`
+and `FcFontRenderPrepare` over the whole font set, eight times) when a
+collection with system fonts was made. Each is now sorted the first time
+`Collection::generic_families` asks for it, kept per process in the system
+part every clone shares. The sort and its answer are unchanged.
+`Collection::sorted_generic_families` (hidden) counts the sorted ones, for
+tests.

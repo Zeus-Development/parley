@@ -7,8 +7,9 @@ use super::FamilyId;
 use crate::GenericFamily;
 use smallvec::SmallVec;
 
-type FamilyVec = SmallVec<[FamilyId; 2]>;
-const COUNT: usize = GenericFamily::MAX_VALUE as usize + 1;
+// VIPER-PATCH(lazy-generic-families): crate-visible for the lazy map.
+pub(crate) type FamilyVec = SmallVec<[FamilyId; 2]>;
+pub(crate) const COUNT: usize = GenericFamily::MAX_VALUE as usize + 1;
 
 /// Maps generic families to family identifiers.
 #[derive(Clone, Default, Debug)]
