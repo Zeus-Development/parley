@@ -28,8 +28,8 @@ Branch: viper/fontique-0.12.0
   the pinned commit differ from the ledger ids, or when a changed file
   carries no marker.
 - **Commits.** Each commit's message starts with the markers of the patches
-  it carries. The two first patches change the same functions of the same
-  files, so they came in one commit.
+  it carries. `local-name-index` and `lazy-generic-families` change the
+  same functions of the same files, so they came in one commit.
 - **Upstream.** Each patch is a change of Viper's own. linebender's LLM
   policy (https://linebender.org/wiki/llm-policy/) asks for reports and
   descriptions in a person's own words, so their reports wait for one; the
@@ -47,6 +47,7 @@ Branch: viper/fontique-0.12.0
 |---|---|---|---|
 | local-name-index | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs` | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
 | lazy-generic-families | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs`, `fontique/src/generic.rs` | `viper-text` `fontique_fork::generic_families_are_sorted_at_first_use` |
+| registry-deps | Viper-only; never offered | `Cargo.toml` (the workspace root) | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
 
 ## local-name-index
 
@@ -70,3 +71,15 @@ collection with system fonts was made. Each is now sorted the first time
 part every clone shares. The sort and its answer are unchanged.
 `Collection::sorted_generic_families` (hidden) counts the sorted ones, for
 tests.
+
+## registry-deps
+
+`Cargo.toml` (the workspace root): `[workspace.dependencies]` names
+`parlance = { version = "0.1.1", default-features = false }` without its
+path. fontique takes it through `workspace = true`, so a git dependency on
+fontique builds against the published parlance, the one parley 0.12.0 from
+crates.io uses too, and Viper takes only `fontique` from here: its
+`Cargo.lock` changes only fontique's source line. The workspace's other
+members build against the published parlance as well. Viper's gate step
+`fontique-fork` fails when another package of this repository reaches its
+graph.

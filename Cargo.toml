@@ -34,7 +34,9 @@ repository = "https://github.com/linebender/parley"
 
 [workspace.dependencies]
 # Local crates
-parlance = { version = "0.1.1", default-features = false, path = "parlance" }
+# VIPER-PATCH(registry-deps): parlance from crates.io, so a git dependency on
+# fontique builds no other package from this repository.
+parlance = { version = "0.1.1", default-features = false }
 fontique = { version = "0.12.0", default-features = false, path = "fontique" }
 parley = { version = "0.12.0", default-features = false, path = "parley" }
 parley_data = { version = "0.12.0", path = "parley_data", default-features = false }
