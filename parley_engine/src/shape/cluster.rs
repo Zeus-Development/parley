@@ -344,6 +344,13 @@ impl CharCluster {
         if !tests_force_full_path() && self.adds_nothing_past_pairwise(analysis_data_sources) {
             return;
         }
+        // K6263 PROBE (scratch branch only): one line per cluster that takes the full path.
+        {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/k6263-probe.txt") {
+                let _ = writeln!(f, "{}", if self.chars.len() >= 2 { "multi" } else { "one" });
+            }
+        }
         let mut nfd = core::mem::take(&mut self.equivalents.nfd);
         nfd.clear();
         let decomposer = const { DecomposingNormalizerBorrowed::new_nfd() };
