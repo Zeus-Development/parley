@@ -34,16 +34,17 @@ repository = "https://github.com/linebender/parley"
 
 [workspace.dependencies]
 # Local crates
-# VIPER-PATCH(registry-deps): parlance from crates.io, so a git dependency on
-# fontique builds no other package from this repository.
+# VIPER-PATCH(registry-deps): parlance, parley_data and parley_emoji from
+# crates.io, so a git dependency on fontique or parley_engine builds no other
+# package from this repository.
 parlance = { version = "0.1.1", default-features = false }
 fontique = { version = "0.12.0", default-features = false, path = "fontique" }
 parley = { version = "0.12.0", default-features = false, path = "parley" }
-parley_data = { version = "0.12.0", path = "parley_data", default-features = false }
+parley_data = { version = "0.12.0", default-features = false }
 parley_data_gen = { path = "parley_data_gen" }
 parley_dev = { default-features = false, path = "parley_dev" }
 parley_engine = { version = "0.12.0", default-features = false, path = "parley_engine" }
-parley_emoji = { version = "0.12.0", default-features = false, path = "parley_emoji" }
+parley_emoji = { version = "0.12.0", default-features = false }
 parley_linebreaking_cases = { path = "parley_tests/linebreaking_cases" }
 
 # External dependencies

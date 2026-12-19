@@ -1,11 +1,13 @@
 # Viper's parley fork: patch ledger
 
 This repository is a fork of [parley](https://github.com/linebender/parley)
-kept by the Viper project, for its `fontique` crate. Its `viper/*` branches
-carry a small set of patches on top of exact release commits; `main` and
-every other branch are not Viper's and follow their own history. Viper
-builds `fontique` from one exact commit of a `viper/*` branch, through a
-Cargo `[patch.crates-io]` entry; parley's other crates stay on crates.io.
+kept by the Viper project, for its `fontique` and `parley_engine` crates.
+Its `viper/*` branches carry a small set of patches on top of exact release
+commits; `main` and every other branch are not Viper's and follow their own
+history. Viper builds `fontique` and `parley_engine` from one exact commit
+of a `viper/*` branch, through Cargo `[patch.crates-io]` entries; parley's
+other crates (`parley`, `parlance`, `parley_data`, `parley_emoji`) stay on
+crates.io.
 
 This file is the canonical ledger of those patches. Viper's own record of
 the fork (how the pin moves, the gate step that checks it, the cargo-deny
@@ -37,7 +39,7 @@ Branch: viper/fontique-0.12.0
   release has the change (or upstream's own equivalent): the next branch,
   `viper/fontique-<version>`, starts from that release with only the
   patches still needed, and the fork goes with the last of them.
-- **Licences.** fontique is Apache-2.0 OR MIT (`LICENSE-APACHE`,
+- **Licences.** fontique and parley_engine are Apache-2.0 OR MIT (`LICENSE-APACHE`,
   `LICENSE-MIT`). The patched files keep their notices and stay available
   under both here; the licence files are unchanged.
 
@@ -75,11 +77,13 @@ tests.
 ## registry-deps
 
 `Cargo.toml` (the workspace root): `[workspace.dependencies]` names
-`parlance = { version = "0.1.1", default-features = false }` without its
-path. fontique takes it through `workspace = true`, so a git dependency on
-fontique builds against the published parlance, the one parley 0.12.0 from
-crates.io uses too, and Viper takes only `fontique` from here: its
-`Cargo.lock` changes only fontique's source line. The workspace's other
-members build against the published parlance as well. Viper's gate step
-`fontique-fork` fails when another package of this repository reaches its
-graph.
+`parlance = { version = "0.1.1", default-features = false }`,
+`parley_data = { version = "0.12.0", default-features = false }` and
+`parley_emoji = { version = "0.12.0", default-features = false }` without
+their paths. fontique and parley_engine take them through
+`workspace = true`, so a git dependency on either builds against the
+published crates, the ones parley 0.12.0 from crates.io uses too, and Viper
+takes only `fontique` and `parley_engine` from here: its `Cargo.lock`
+changes only their source lines. The workspace's other members build
+against the published crates as well. Viper's gate step `fontique-fork`
+fails when another package of this repository reaches its graph.
