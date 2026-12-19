@@ -52,6 +52,7 @@ Branch: viper/fontique-0.12.0
 | registry-deps | Viper-only; never offered | `Cargo.toml` (the workspace root) | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
 | substitute-coverage | fixed upstream in linebender/parley#1031 (ba986b0), unreleased: drop at the pin | `parley_engine/src/shape/cluster.rs` | `viper-text` `cluster_equivalence::space_and_hyphen_substitutes_stay_in_the_primary` |
 | cluster-equivalence | Viper's own; report pending (owner) | `parley_engine/src/shape/cluster.rs` | `viper-text` `cluster_equivalence::canonical_equivalents_stay_in_the_primary` |
+| stable-file-ids | Viper's own; upstream candidate, report pending (owner, own words) | `fontique/src/source_cache.rs` | `viper-text` `fontique_fork::a_font_file_mapped_again_keeps_its_data_id` |
 
 ## local-name-index
 
@@ -136,3 +137,21 @@ takes the full path. The unit tests are `shape::cluster::tests::equivalents`;
 one of them scores every code point with a canonical decomposition (and a
 sample without) on both paths, on three face sets, and finds the same
 coverage in every face.
+
+## stable-file-ids
+
+`load_blob` (`fontique/src/source_cache.rs`) wrapped each mapping of a font
+file in a new `Blob`, with a new data id. A file whose last holder dropped
+it (a shared cache's entries are weak, and a `SourceCache` prunes its own)
+came back from the next query as new font data, so every cache keyed by
+blob id (Parley's and Viper's shaping data, a renderer's typefaces) missed
+and built the same face again, once per mapping. `load_blob` now keeps,
+per process, the id each file was first mapped with, keyed by the open
+file's identity (device and inode on Unix, the path elsewhere), its length
+and its modification time, and builds the blob of a later mapping of the
+same file with that id (`Blob::from_raw_parts`). The table holds no bytes,
+only a few words per file, and its lock is taken only when a file is
+mapped, never on a cache hit. A file rewritten or replaced has another
+length, modification time or inode, so it gets a new id. The mapping's
+lifetime is unchanged: it is released with its last holder, as before. The
+unit tests are `source_cache::tests`.
