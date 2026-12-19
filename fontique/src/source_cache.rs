@@ -246,9 +246,143 @@ impl<T> From<&Entry<Blob<T>>> for Entry<WeakBlob<T>> {
     }
 }
 
+// VIPER-PATCH(stable-file-ids): a font file mapped again keeps the data id
+// it had, so a cache keyed by blob id finds the file's earlier entries.
 #[cfg(feature = "std")]
 pub(crate) fn load_blob(path: &Path) -> Option<Blob<u8>> {
     let file = std::fs::File::open(path).ok()?;
-    let mapped = unsafe { memmap2::Mmap::map(&file).ok()? };
-    Some(Blob::new(Arc::new(mapped)))
+    let mapped: Arc<dyn AsRef<[u8]> + Send + Sync> =
+        Arc::new(unsafe { memmap2::Mmap::map(&file).ok()? });
+    let Some((place, version)) = identity(path, &file) else {
+        return Some(Blob::new(mapped));
+    };
+    let mut ids = file_ids();
+    let known = ids.get(&place).filter(|known| known.version == version);
+    let blob = match known {
+        Some(known) => Blob::from_raw_parts(mapped, known.id),
+        None => Blob::new(mapped),
+    };
+    // A rewritten file's entry is replaced: one entry per file.
+    ids.insert(
+        place,
+        FileId {
+            version,
+            id: blob.id(),
+        },
+    );
+    Some(blob)
+}
+
+// VIPER-PATCH(stable-file-ids): where a file is. On Unix the device and inode
+// of the open file; elsewhere its path.
+#[cfg(all(feature = "std", unix))]
+type FilePlace = (u64, u64);
+#[cfg(all(feature = "std", not(unix)))]
+type FilePlace = std::path::PathBuf;
+
+// VIPER-PATCH(stable-file-ids): the version of the file at a place, its
+// length and modification time, and the data id it was mapped with.
+#[cfg(feature = "std")]
+struct FileId {
+    version: (u64, Option<std::time::SystemTime>),
+    id: u64,
+}
+
+// VIPER-PATCH(stable-file-ids): each file's data id, by place: a few words
+// per file, never its bytes. Locked only when a file is mapped.
+#[cfg(feature = "std")]
+fn file_ids() -> std::sync::MutexGuard<'static, std::collections::HashMap<FilePlace, FileId>> {
+    static FILE_IDS: std::sync::OnceLock<Mutex<std::collections::HashMap<FilePlace, FileId>>> =
+        std::sync::OnceLock::new();
+    FILE_IDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// VIPER-PATCH(stable-file-ids): read from the open file, the one mapped.
+#[cfg(feature = "std")]
+#[cfg_attr(unix, allow(unused_variables))]
+fn identity(
+    path: &Path,
+    file: &std::fs::File,
+) -> Option<(FilePlace, (u64, Option<std::time::SystemTime>))> {
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    let place = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let place = path.to_path_buf();
+    Some((place, (meta.len(), meta.modified().ok())))
+}
+
+// VIPER-PATCH(stable-file-ids)
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::{SourceCache, file_ids, load_blob};
+    use crate::source::{SourceId, SourceInfo, SourceKind};
+    use std::path::PathBuf;
+
+    fn scratch(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(std::format!(
+            "fontique-stable-file-ids-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The entries holding data id `id`.
+    fn entries_with(id: u64) -> usize {
+        file_ids().values().filter(|known| known.id == id).count()
+    }
+
+    #[test]
+    fn a_file_mapped_again_keeps_its_id() {
+        let path = scratch("again", b"font bytes");
+        let blob = load_blob(&path).unwrap();
+        let (id, weak) = (blob.id(), blob.downgrade());
+        drop(blob);
+        assert!(weak.upgrade().is_none(), "the first mapping is gone");
+        let again = load_blob(&path).unwrap();
+        assert_eq!(again.id(), id);
+        assert_eq!(again.data(), b"font bytes");
+        assert_eq!(entries_with(id), 1);
+        drop(again);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_shared_cache_reloads_a_released_file_with_its_id() {
+        let path = scratch("shared", b"shared font bytes");
+        let source = SourceInfo::new(SourceId::new(), SourceKind::Path(path.as_path().into()));
+        let mut cache = SourceCache::new_shared();
+        let id = cache.get(&source).unwrap().id();
+        // Nothing holds the file now: the shared map's weak entry is dead.
+        cache.prune(0, false);
+        let mut other = cache.clone();
+        assert_eq!(other.get(&source).unwrap().id(), id);
+        drop((cache, other));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_rewritten_or_replaced_file_gets_a_new_id() {
+        let path = scratch("rewritten", b"first");
+        let first = load_blob(&path).unwrap().id();
+        std::fs::write(&path, b"second, longer").unwrap();
+        let rewritten = load_blob(&path).unwrap();
+        assert_ne!(rewritten.id(), first);
+        assert_eq!(rewritten.data(), b"second, longer");
+        // The rewrite replaced the file's entry: one entry, the new id.
+        assert_eq!(entries_with(first), 0);
+        let rewritten = rewritten.id();
+        assert_eq!(entries_with(rewritten), 1);
+        let other = scratch("replacement", b"third");
+        std::fs::rename(&other, &path).unwrap();
+        assert_ne!(load_blob(&path).unwrap().id(), rewritten);
+        std::fs::remove_file(&path).unwrap();
+    }
 }
