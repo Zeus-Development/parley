@@ -340,6 +340,10 @@ impl CharCluster {
         if self.equivalents.computed {
             return;
         }
+        self.equivalents.computed = true;
+        if !tests_force_full_path() && self.adds_nothing_past_pairwise(analysis_data_sources) {
+            return;
+        }
         let mut nfd = core::mem::take(&mut self.equivalents.nfd);
         nfd.clear();
         let decomposer = const { DecomposingNormalizerBorrowed::new_nfd() };
@@ -350,7 +354,6 @@ impl CharCluster {
                 .map(|ch| self.equivalent(ch, analysis_data_sources)),
         );
         let equivalents = &mut self.equivalents;
-        equivalents.computed = true;
         equivalents.differs = !nfd.iter().map(|c| c.ch).eq(self.chars.iter().map(|c| c.ch));
         equivalents.recomposes = nfd
             .iter()
@@ -358,6 +361,27 @@ impl CharCluster {
             .any(|c| is_mark(c.ch, analysis_data_sources));
         equivalents.map_len = contributing(&nfd);
         equivalents.nfd = nfd;
+    }
+
+    // VIPER-PATCH(cluster-equivalence)
+    /// Whether the full decomposition and its recompositions can only repeat forms already scored:
+    /// a one-character cluster with no decomposition (its NFD is itself), or one whose pairwise
+    /// expansion's two parts decompose no further (its NFD is that expansion, and recomposing it
+    /// gives back the expansion or the cluster as written). Japanese kana with a voicing mark are
+    /// the common case, tried in every Latin face before a CJK one.
+    fn adds_nothing_past_pairwise(&self, analysis_data_sources: &AnalysisDataSources) -> bool {
+        let [only] = self.chars.as_slice() else {
+            return false;
+        };
+        let decomposer = analysis_data_sources.decomposing_normalizer();
+        match decomposer.decompose(only.ch) {
+            Decomposed::Default => true,
+            Decomposed::Expansion(a, b) => {
+                decomposer.decompose(a) == Decomposed::Default
+                    && decomposer.decompose(b) == Decomposed::Default
+            }
+            Decomposed::Singleton(_) => false,
+        }
     }
 
     // VIPER-PATCH(cluster-equivalence)
@@ -681,6 +705,21 @@ impl Equivalents {
 }
 
 // VIPER-PATCH(cluster-equivalence)
+/// Set by one unit test to score clusters on the full path, never skipping it.
+#[cfg(test)]
+static FULL_PATH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+// VIPER-PATCH(cluster-equivalence)
+/// Whether a unit test asks for the full path (never outside tests).
+#[inline(always)]
+fn tests_force_full_path() -> bool {
+    #[cfg(test)]
+    return FULL_PATH.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
+}
+
+// VIPER-PATCH(cluster-equivalence)
 /// Whether `ch` is a mark (general category M), the characters the shaper recomposes.
 fn is_mark(ch: char, analysis_data_sources: &AnalysisDataSources) -> bool {
     matches!(
@@ -754,9 +793,10 @@ mod tests {
         use alloc::string::String;
         use alloc::vec::Vec;
 
-        use icu_normalizer::ComposingNormalizerBorrowed;
+        use icu_normalizer::properties::Decomposed;
+        use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 
-        use super::super::{Char, CharCluster, contributing, is_mark};
+        use super::super::{Char, CharCluster, Coverage, contributing, is_mark};
         use crate::analysis::AnalysisDataSources;
 
         /// `text` as one cluster, flagged as the analysis flags it.
@@ -795,6 +835,135 @@ mod tests {
             assert!(covered("\u{1E9B}", "\u{17F}\u{307}"));
             assert!(!covered("\u{E9}", "e"));
             assert!(!covered("a\u{308}", "a"));
+        }
+
+        #[test]
+        fn only_singletons_and_deeper_decompositions_add_forms() {
+            let sources = AnalysisDataSources::new();
+            for (text, adds) in [
+                ("\u{6F22}", false),
+                ("\u{304C}", false),
+                ("\u{E9}", false),
+                ("\u{374}", true),
+                ("\u{212B}", true),
+                ("\u{1E69}", true),
+                ("e\u{301}", true),
+            ] {
+                assert_eq!(
+                    !cluster(text).adds_nothing_past_pairwise(&sources),
+                    adds,
+                    "{text:?}"
+                );
+            }
+            // が in a face with neither it nor its parts, then in one with its parts.
+            assert!(!covered("\u{304C}", "x"));
+            assert!(covered("\u{304C}", "\u{304B}\u{3099}"));
+        }
+
+        /// A face set of A's ruling: the faces' character sets, in list order.
+        type Faces = [fn(char) -> bool; 2];
+
+        fn latin(ch: char) -> bool {
+            matches!(ch, ' '..='\u{24F}' | '\u{300}'..='\u{36F}')
+        }
+
+        fn ascii(ch: char) -> bool {
+            matches!(ch, ' '..='~')
+        }
+
+        fn cjk(ch: char) -> bool {
+            matches!(ch, '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7A3}')
+                || matches!(ch, '\u{1100}'..='\u{11FF}')
+        }
+
+        /// Every composition whose full decomposition has three or more characters, and the
+        /// letters, but none of the two-character intermediates (U+1E69 without U+1E63).
+        fn composed_not_intermediate(ch: char) -> bool {
+            let nfd = DecomposingNormalizerBorrowed::new_nfd();
+            ch.is_ascii_alphanumeric() || nfd.normalize_iter(core::iter::once(ch)).count() >= 3
+        }
+
+        fn everything(_: char) -> bool {
+            true
+        }
+
+        /// The coverage of `text` in each face of `faces`, by the fast or the full path.
+        fn coverages(text: &str, faces: Faces, full: bool) -> [Coverage; 2] {
+            let sources = AnalysisDataSources::new();
+            let path = &super::super::FULL_PATH;
+            path.store(full, core::sync::atomic::Ordering::Relaxed);
+            let mut cluster = cluster(text);
+            let result = faces.map(|face| cluster.calculate_coverage(face, &sources));
+            path.store(false, core::sync::atomic::Ordering::Relaxed);
+            result
+        }
+
+        #[test]
+        fn the_fast_path_gives_every_answer_of_the_full_path() {
+            let sources = AnalysisDataSources::new();
+            let decomposer = sources.decomposing_normalizer();
+            let sets: [(&str, Faces); 3] = [
+                ("Latin only", [latin, ascii]),
+                ("Latin then CJK", [latin, cjk]),
+                (
+                    "composed, not intermediate",
+                    [composed_not_intermediate, everything],
+                ),
+            ];
+            // Every code point with a canonical decomposition (Hangul syllables included), and
+            // every 61st one without.
+            let points: Vec<char> = (0..=0x10FFFF_u32)
+                .filter_map(char::from_u32)
+                .enumerate()
+                .filter(|(i, ch)| decomposer.decompose(*ch) != Decomposed::Default || i % 61 == 0)
+                .map(|(_, ch)| ch)
+                .collect();
+            for named in [
+                '\u{304C}', '\u{3071}', '\u{E9}', '\u{212B}', '\u{2126}', '\u{1E69}', '\u{1D5}',
+            ] {
+                assert!(points.contains(&named), "{named:?}");
+            }
+            assert!(points.len() > 13_000, "{}", points.len());
+            let mut wrong = Vec::new();
+            for ch in points {
+                let text = String::from(ch);
+                for (name, faces) in &sets {
+                    let (fast, full) = (
+                        coverages(&text, *faces, false),
+                        coverages(&text, *faces, true),
+                    );
+                    if fast != full || fast.map(|c| c.total) != full.map(|c| c.total) {
+                        wrong.push(alloc::format!(
+                            "U+{:04X} {name}: {fast:?} != {full:?}",
+                            ch as u32
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        #[test]
+        fn the_named_cases_take_the_path_their_decomposition_needs() {
+            let sources = AnalysisDataSources::new();
+            // が and ぱ: kana with a voicing mark; é: one level.
+            for skipped in ["\u{304C}", "\u{3071}", "\u{E9}"] {
+                assert!(
+                    cluster(skipped).adds_nothing_past_pairwise(&sources),
+                    "{skipped:?}"
+                );
+            }
+            // Singletons (U+212B is U+00C5, U+2126 is U+03A9) and two levels (U+1E69, U+01D5).
+            for full in ["\u{212B}", "\u{2126}", "\u{1E69}", "\u{1D5}"] {
+                assert!(
+                    !cluster(full).adds_nothing_past_pairwise(&sources),
+                    "{full:?}"
+                );
+            }
+            assert!(covered("\u{2126}", "\u{3A9}"));
+            assert!(covered("\u{1D5}", "U\u{308}\u{304}"));
+            assert!(covered("\u{1D5}", "\u{DC}\u{304}"));
+            assert!(covered("\u{3071}", "\u{306F}\u{309A}"));
         }
 
         #[test]

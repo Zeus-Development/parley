@@ -126,5 +126,13 @@ draw with `.notdef`. A character of the cluster as written keeps its flags
 in its equivalents, so a variation selector stays out of coverage. The NFD
 is computed once per cluster, and only when the face's coverage of the
 cluster as written and of the pairwise step is incomplete; the recomposition
-runs per face, only when the decomposition has a mark. The unit tests are
-`shape::cluster::tests::equivalents`.
+runs per face, only when the decomposition has a mark. A one-character
+cluster takes Parley's own one-step decomposition first: with none (most
+CJK), or with a pairwise expansion whose two parts decompose no further
+(Japanese kana with a voicing mark, é), its NFD and recompositions would
+only repeat forms already scored, so neither is built. Only a singleton, a
+decomposition of several levels or a cluster of two or more characters
+takes the full path. The unit tests are `shape::cluster::tests::equivalents`;
+one of them scores every code point with a canonical decomposition (and a
+sample without) on both paths, on three face sets, and finds the same
+coverage in every face.
