@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use icu_normalizer::properties::Decomposed;
 // VIPER-PATCH(cluster-equivalence)
 use icu_normalizer::DecomposingNormalizerBorrowed;
-use icu_normalizer::properties::CanonicalCombiningClassMapBorrowed;
+use icu_normalizer::properties::{
+    CanonicalCombiningClassMapBorrowed, CanonicalDecompositionBorrowed,
+};
 use icu_properties::props::GeneralCategory;
 use parley_emoji::{EmojiDFA, EmojiPresentationStyle, EmojiSegmentationCategory};
 
@@ -276,6 +278,11 @@ impl CharCluster {
 
                 let decomposer = analysis_data_sources.decomposing_normalizer();
                 let decomp = decomposer.decompose(self.chars[0].ch);
+                // VIPER-PATCH(cluster-equivalence): no decomposition, or a one-level expansion,
+                // leaves no form past this step to score, so `decompose_fully` builds none.
+                if !tests_force_full_path() && adds_nothing_past(&decomp, &decomposer) {
+                    self.equivalents.computed = true;
+                }
                 match decomp {
                     Decomposed::Default | Decomposed::Singleton(_) => {
                         return None;
@@ -341,9 +348,6 @@ impl CharCluster {
             return;
         }
         self.equivalents.computed = true;
-        if !tests_force_full_path() && self.adds_nothing_past_pairwise(analysis_data_sources) {
-            return;
-        }
         let mut nfd = core::mem::take(&mut self.equivalents.nfd);
         nfd.clear();
         let decomposer = const { DecomposingNormalizerBorrowed::new_nfd() };
@@ -361,27 +365,6 @@ impl CharCluster {
             .any(|c| is_mark(c.ch, analysis_data_sources));
         equivalents.map_len = contributing(&nfd);
         equivalents.nfd = nfd;
-    }
-
-    // VIPER-PATCH(cluster-equivalence)
-    /// Whether the full decomposition and its recompositions can only repeat forms already scored:
-    /// a one-character cluster with no decomposition (its NFD is itself), or one whose pairwise
-    /// expansion's two parts decompose no further (its NFD is that expansion, and recomposing it
-    /// gives back the expansion or the cluster as written). Japanese kana with a voicing mark are
-    /// the common case, tried in every Latin face before a CJK one.
-    fn adds_nothing_past_pairwise(&self, analysis_data_sources: &AnalysisDataSources) -> bool {
-        let [only] = self.chars.as_slice() else {
-            return false;
-        };
-        let decomposer = analysis_data_sources.decomposing_normalizer();
-        match decomposer.decompose(only.ch) {
-            Decomposed::Default => true,
-            Decomposed::Expansion(a, b) => {
-                decomposer.decompose(a) == Decomposed::Default
-                    && decomposer.decompose(b) == Decomposed::Default
-            }
-            Decomposed::Singleton(_) => false,
-        }
     }
 
     // VIPER-PATCH(cluster-equivalence)
@@ -720,6 +703,23 @@ fn tests_force_full_path() -> bool {
 }
 
 // VIPER-PATCH(cluster-equivalence)
+/// Whether a one-character cluster's one-step decomposition `decomp` leaves nothing for the full
+/// decomposition and its recompositions to add: none (its NFD is itself), or an expansion whose two
+/// parts decompose no further (its NFD is that expansion, and recomposing it gives back the
+/// expansion or the cluster as written). Japanese kana with a voicing mark are the common case,
+/// tried in every Latin face before a CJK one.
+fn adds_nothing_past(decomp: &Decomposed, decomposer: &CanonicalDecompositionBorrowed<'_>) -> bool {
+    match *decomp {
+        Decomposed::Default => true,
+        Decomposed::Expansion(a, b) => {
+            decomposer.decompose(a) == Decomposed::Default
+                && decomposer.decompose(b) == Decomposed::Default
+        }
+        Decomposed::Singleton(_) => false,
+    }
+}
+
+// VIPER-PATCH(cluster-equivalence)
 /// Whether `ch` is a mark (general category M), the characters the shaper recomposes.
 fn is_mark(ch: char, analysis_data_sources: &AnalysisDataSources) -> bool {
     matches!(
@@ -743,6 +743,9 @@ struct Mapper<'a> {
 
 impl<'a> Mapper<'a> {
     /// Returns the coverage of characters contributing to shaping.
+    // VIPER-PATCH(cluster-equivalence): kept inline, as on 0.12.0, now that the full
+    // decomposition and the recomposition call it too (the substitute hunk below is unchanged).
+    #[inline]
     fn coverage(&self, covers: &impl Fn(char) -> bool) -> Coverage {
         let mut mapped: u8 = 0;
         for c in self.chars.iter() {
@@ -837,6 +840,13 @@ mod tests {
             assert!(!covered("a\u{308}", "a"));
         }
 
+        /// Whether the one-step decomposition of `text` already marks the full path as done.
+        fn skips(text: &str, sources: &AnalysisDataSources) -> bool {
+            let mut cluster = cluster(text);
+            let _ = cluster.decomposed(sources);
+            cluster.equivalents.computed
+        }
+
         #[test]
         fn only_singletons_and_deeper_decompositions_add_forms() {
             let sources = AnalysisDataSources::new();
@@ -849,11 +859,7 @@ mod tests {
                 ("\u{1E69}", true),
                 ("e\u{301}", true),
             ] {
-                assert_eq!(
-                    !cluster(text).adds_nothing_past_pairwise(&sources),
-                    adds,
-                    "{text:?}"
-                );
+                assert_eq!(!skips(text, &sources), adds, "{text:?}");
             }
             // が in a face with neither it nor its parts, then in one with its parts.
             assert!(!covered("\u{304C}", "x"));
@@ -948,17 +954,11 @@ mod tests {
             let sources = AnalysisDataSources::new();
             // が and ぱ: kana with a voicing mark; é: one level.
             for skipped in ["\u{304C}", "\u{3071}", "\u{E9}"] {
-                assert!(
-                    cluster(skipped).adds_nothing_past_pairwise(&sources),
-                    "{skipped:?}"
-                );
+                assert!(skips(skipped, &sources), "{skipped:?}");
             }
             // Singletons (U+212B is U+00C5, U+2126 is U+03A9) and two levels (U+1E69, U+01D5).
             for full in ["\u{212B}", "\u{2126}", "\u{1E69}", "\u{1D5}"] {
-                assert!(
-                    !cluster(full).adds_nothing_past_pairwise(&sources),
-                    "{full:?}"
-                );
+                assert!(!skips(full, &sources), "{full:?}");
             }
             assert!(covered("\u{2126}", "\u{3A9}"));
             assert!(covered("\u{1D5}", "U\u{308}\u{304}"));
