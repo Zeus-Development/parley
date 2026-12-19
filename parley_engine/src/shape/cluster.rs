@@ -488,8 +488,14 @@ impl CharCluster {
             }
         }
         // VIPER-PATCH(cluster-equivalence): past the pairwise step, the full decomposition, then
-        // its recomposition where the face maps each composition.
-        self.decompose_fully(analysis_data_sources);
+        // its recomposition where the face maps each composition. Most clusters have neither (the
+        // pairwise step already decided so), and leave here at once, in every face.
+        if !self.equivalents.computed {
+            self.decompose_fully(analysis_data_sources);
+        }
+        if !self.equivalents.differs && !self.equivalents.recomposes {
+            return best_coverage;
+        }
         if self.equivalents.differs {
             let coverage = Mapper {
                 chars: &self.equivalents.nfd,
@@ -799,7 +805,7 @@ mod tests {
         use icu_normalizer::properties::Decomposed;
         use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 
-        use super::super::{Char, CharCluster, Coverage, contributing, is_mark};
+        use super::super::{Char, CharCluster, Coverage, adds_nothing_past, contributing, is_mark};
         use crate::analysis::AnalysisDataSources;
 
         /// `text` as one cluster, flagged as the analysis flags it.
@@ -840,11 +846,16 @@ mod tests {
             assert!(!covered("a\u{308}", "a"));
         }
 
-        /// Whether the one-step decomposition of `text` already marks the full path as done.
+        /// Whether the one-step decomposition of `text` leaves the full path nothing to add.
+        /// It reads the decision itself, never the test-only full-path switch that the exhaustive
+        /// test sets while other tests run in parallel.
         fn skips(text: &str, sources: &AnalysisDataSources) -> bool {
-            let mut cluster = cluster(text);
-            let _ = cluster.decomposed(sources);
-            cluster.equivalents.computed
+            let decomposer = sources.decomposing_normalizer();
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => adds_nothing_past(&decomposer.decompose(ch), &decomposer),
+                _ => false,
+            }
         }
 
         #[test]
