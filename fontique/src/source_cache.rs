@@ -326,7 +326,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn scratch(name: &str, bytes: &[u8]) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(std::format!(
             "fontique-stable-file-ids-{}-{name}",
             std::process::id()
         ));
