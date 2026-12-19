@@ -8,6 +8,10 @@ use core::cmp::Ordering;
 
 use alloc::vec::Vec;
 use icu_normalizer::properties::Decomposed;
+// VIPER-PATCH(cluster-equivalence)
+use icu_normalizer::DecomposingNormalizerBorrowed;
+use icu_normalizer::properties::CanonicalCombiningClassMapBorrowed;
+use icu_properties::props::GeneralCategory;
 use parley_emoji::{EmojiDFA, EmojiPresentationStyle, EmojiSegmentationCategory};
 
 use crate::{CharInfo, analysis::AnalysisDataSources};
@@ -22,6 +26,8 @@ pub struct CharCluster {
     comp: Form,
     decomp: Form,
     emoji_presentation_style: EmojiPresentationStyle,
+    // VIPER-PATCH(cluster-equivalence)
+    equivalents: Equivalents,
 }
 
 impl CharCluster {
@@ -236,6 +242,8 @@ impl CharCluster {
         self.comp.clear();
         self.decomp.clear();
         self.emoji_presentation_style = EmojiPresentationStyle::Default;
+        // VIPER-PATCH(cluster-equivalence)
+        self.equivalents.clear();
     }
 
     #[inline(always)]
@@ -325,6 +333,97 @@ impl CharCluster {
         }
     }
 
+    // VIPER-PATCH(cluster-equivalence)
+    /// Computes the cluster's full canonical decomposition (NFD) once per cluster: singleton and
+    /// recursive decompositions included, for clusters of any length, in canonical order.
+    fn decompose_fully(&mut self, analysis_data_sources: &AnalysisDataSources) {
+        if self.equivalents.computed {
+            return;
+        }
+        let mut nfd = core::mem::take(&mut self.equivalents.nfd);
+        nfd.clear();
+        let decomposer = const { DecomposingNormalizerBorrowed::new_nfd() };
+        let chars = self.chars.iter().map(|c| c.ch);
+        nfd.extend(
+            decomposer
+                .normalize_iter(chars)
+                .map(|ch| self.equivalent(ch, analysis_data_sources)),
+        );
+        let equivalents = &mut self.equivalents;
+        equivalents.computed = true;
+        equivalents.differs = !nfd.iter().map(|c| c.ch).eq(self.chars.iter().map(|c| c.ch));
+        equivalents.recomposes = nfd
+            .iter()
+            .skip(1)
+            .any(|c| is_mark(c.ch, analysis_data_sources));
+        equivalents.map_len = contributing(&nfd);
+        equivalents.nfd = nfd;
+    }
+
+    // VIPER-PATCH(cluster-equivalence)
+    /// `ch` as a character of one of the cluster's equivalents: a character of the cluster as
+    /// written keeps its flags (so a variation selector stays out of coverage), another is a
+    /// character the shaper maps with the cluster's style.
+    fn equivalent(&self, ch: char, analysis_data_sources: &AnalysisDataSources) -> Char {
+        self.chars
+            .iter()
+            .find(|c| c.ch == ch)
+            .copied()
+            .unwrap_or_else(|| Char {
+                ch,
+                is_control_character: false,
+                contributes_to_shaping: Self::contributes_to_shaping(ch, analysis_data_sources),
+                style_index: self.chars.first().map_or(0, |c| c.style_index),
+            })
+    }
+
+    // VIPER-PATCH(cluster-equivalence)
+    /// The coverage of the cluster's full decomposition recomposed mark by mark where the face
+    /// maps each composition, as the shaper recomposes it: a mark composes with the last starter
+    /// when nothing between them blocks it (UAX #15: each character between has a lower,
+    /// non-zero combining class) and `covers` the composed character; else it stays. This is the
+    /// cluster's NFC whenever the face maps each step on the way to it.
+    fn recomposed_coverage(
+        &mut self,
+        covers: &impl Fn(char) -> bool,
+        analysis_data_sources: &AnalysisDataSources,
+    ) -> Coverage {
+        let composer = analysis_data_sources.composing_normalizer();
+        let classes = const { CanonicalCombiningClassMapBorrowed::new() };
+        let Equivalents {
+            nfd, recomposed, ..
+        } = &mut self.equivalents;
+        recomposed.clear();
+        let mut starter = 0;
+        for (i, c) in nfd.iter().enumerate() {
+            let unblocked = i > 0
+                && is_mark(c.ch, analysis_data_sources)
+                && (starter + 1 == recomposed.len()
+                    || recomposed
+                        .last()
+                        .is_some_and(|prev| classes.get_u8(prev.ch) < classes.get_u8(c.ch)));
+            if unblocked
+                && let Some(base) = recomposed.get_mut(starter)
+                && let Some(composed) = composer.compose(base.ch, c.ch)
+                && covers(composed)
+            {
+                base.ch = composed;
+                base.contributes_to_shaping =
+                    Self::contributes_to_shaping(composed, analysis_data_sources);
+                continue;
+            }
+            recomposed.push(*c);
+            if classes.get_u8(c.ch) == 0 {
+                starter = recomposed.len() - 1;
+            }
+        }
+        Mapper {
+            chars: recomposed,
+            map_len: contributing(recomposed),
+        }
+        .coverage(covers)
+    }
+
     /// Calculate a candidate font's coverage of this character cluster.
     ///
     /// The callback `covers` should return whether the character is covered by the font under
@@ -379,6 +478,28 @@ impl CharCluster {
                         return best_coverage;
                     }
                 }
+            }
+        }
+        // VIPER-PATCH(cluster-equivalence): past the pairwise step, the full decomposition, then
+        // its recomposition where the face maps each composition.
+        self.decompose_fully(analysis_data_sources);
+        if self.equivalents.differs {
+            let coverage = Mapper {
+                chars: &self.equivalents.nfd,
+                map_len: self.equivalents.map_len,
+            }
+            .coverage(&covers);
+            if coverage > best_coverage {
+                best_coverage = coverage;
+                if coverage.is_complete() {
+                    return best_coverage;
+                }
+            }
+        }
+        if self.equivalents.recomposes {
+            let coverage = self.recomposed_coverage(&covers, analysis_data_sources);
+            if coverage > best_coverage {
+                best_coverage = coverage;
             }
         }
 
@@ -529,6 +650,53 @@ impl Form {
     }
 }
 
+// VIPER-PATCH(cluster-equivalence)
+/// The cluster's canonical equivalents past the pairwise step (UAX #15).
+#[derive(Clone, Debug, Default)]
+struct Equivalents {
+    /// Whether `nfd` holds this cluster's decomposition.
+    computed: bool,
+    /// Whether `nfd` differs from the cluster as written.
+    differs: bool,
+    /// Whether `nfd` has a mark after its first character, so a face may recompose it.
+    recomposes: bool,
+    /// The cluster's full canonical decomposition.
+    nfd: Vec<Char>,
+    /// The characters of `nfd` contributing to shaping.
+    map_len: u8,
+    /// `nfd` recomposed for the face being scored.
+    recomposed: Vec<Char>,
+}
+
+// VIPER-PATCH(cluster-equivalence)
+impl Equivalents {
+    fn clear(&mut self) {
+        self.computed = false;
+        self.differs = false;
+        self.recomposes = false;
+        self.nfd.clear();
+        self.map_len = 0;
+        self.recomposed.clear();
+    }
+}
+
+// VIPER-PATCH(cluster-equivalence)
+/// Whether `ch` is a mark (general category M), the characters the shaper recomposes.
+fn is_mark(ch: char, analysis_data_sources: &AnalysisDataSources) -> bool {
+    matches!(
+        analysis_data_sources.properties(ch).general_category(),
+        GeneralCategory::NonspacingMark
+            | GeneralCategory::SpacingMark
+            | GeneralCategory::EnclosingMark
+    )
+}
+
+// VIPER-PATCH(cluster-equivalence)
+/// The count of `chars` contributing to shaping, saturated as [`Coverage`] counts.
+fn contributing(chars: &[Char]) -> u8 {
+    u8::try_from(chars.iter().filter(|c| c.contributes_to_shaping).count()).unwrap_or(u8::MAX)
+}
+
 struct Mapper<'a> {
     chars: &'a [Char],
     map_len: u8,
@@ -579,6 +747,132 @@ mod tests {
     use crate::shape::Whitespace;
 
     use super::Coverage;
+
+    // VIPER-PATCH(cluster-equivalence): the coverage of canonical equivalents (and, with
+    // substitute-coverage, the space and hyphen substitutes).
+    mod equivalents {
+        use alloc::string::String;
+        use alloc::vec::Vec;
+
+        use icu_normalizer::ComposingNormalizerBorrowed;
+
+        use super::super::{Char, CharCluster, contributing, is_mark};
+        use crate::analysis::AnalysisDataSources;
+
+        /// `text` as one cluster, flagged as the analysis flags it.
+        fn cluster(text: &str) -> CharCluster {
+            let sources = AnalysisDataSources::new();
+            let chars: Vec<Char> = text
+                .chars()
+                .map(|ch| Char {
+                    ch,
+                    is_control_character: false,
+                    contributes_to_shaping: CharCluster::contributes_to_shaping(ch, &sources),
+                    style_index: 0,
+                })
+                .collect();
+            CharCluster {
+                map_len: contributing(&chars),
+                force_normalize: text.chars().skip(1).any(|ch| is_mark(ch, &sources)),
+                chars,
+                ..CharCluster::default()
+            }
+        }
+
+        /// Whether a face mapping exactly `mapped` covers `text` completely.
+        fn covered(text: &str, mapped: &str) -> bool {
+            let sources = AnalysisDataSources::new();
+            cluster(text)
+                .calculate_coverage(|ch| mapped.contains(ch), &sources)
+                .is_complete()
+        }
+
+        #[test]
+        fn as_written_and_the_pairwise_step() {
+            assert!(covered("\u{E9}", "\u{E9}"));
+            assert!(covered("\u{E9}", "e\u{301}"));
+            assert!(covered("e\u{301}", "\u{E9}"));
+            assert!(covered("\u{1E9B}", "\u{17F}\u{307}"));
+            assert!(!covered("\u{E9}", "e"));
+            assert!(!covered("a\u{308}", "a"));
+        }
+
+        #[test]
+        fn a_singleton_decomposition() {
+            assert!(covered("\u{374}", "\u{2B9}"));
+            assert!(covered("\u{212B}", "\u{C5}"));
+            assert!(covered("\u{212B}", "A\u{30A}"));
+            assert!(!covered("\u{374}", "x"));
+        }
+
+        #[test]
+        fn a_multi_level_decomposition() {
+            assert!(covered("\u{1E69}", "s\u{323}\u{307}"));
+            assert!(covered("\u{1E69}", "\u{1E63}\u{307}"));
+            assert!(!covered("\u{1E69}", "s\u{323}"));
+        }
+
+        #[test]
+        fn three_characters_in_canonical_order() {
+            // As written the dot above comes first; the decomposition puts the dot below
+            // (class 220) before it (class 230), and recomposes s + U+0323 into U+1E63.
+            assert!(covered("s\u{307}\u{323}", "\u{1E63}\u{307}"));
+            assert!(covered("\u{1E61}\u{323}", "s\u{323}\u{307}"));
+        }
+
+        #[test]
+        fn recomposition_needs_each_step_mapped() {
+            // The shaper composes s + U+0323 only into a mapped U+1E63, so a face with U+1E69
+            // alone would draw s as .notdef: the cluster is not covered.
+            assert!(!covered("s\u{323}\u{307}", "\u{1E69}"));
+            assert!(covered("s\u{323}\u{307}", "\u{1E63}\u{1E69}"));
+        }
+
+        #[test]
+        fn recomposition_reaches_nfc() {
+            let sources = AnalysisDataSources::new();
+            let text = "e\u{323}\u{302}";
+            let nfc: String = ComposingNormalizerBorrowed::new_nfc().normalize(text).into();
+            assert_eq!(nfc, "\u{1EC7}");
+            let mut cluster = cluster(text);
+            let mapped = |ch| "\u{1EB9}\u{1EC7}".contains(ch);
+            assert!(cluster.calculate_coverage(mapped, &sources).is_complete());
+            let recomposed: String = cluster.equivalents.recomposed.iter().map(|c| c.ch).collect();
+            assert_eq!(recomposed, nfc);
+        }
+
+        #[test]
+        fn a_blocked_mark_stays() {
+            // With U+00E2 unmapped, U+0302 stays after the a, and blocks U+0301 (both class
+            // 230): a + U+0301 is not composed past it, so U+00E1 does not cover the a.
+            assert!(!covered("a\u{302}\u{301}", "\u{E1}\u{302}"));
+            assert!(covered("a\u{302}\u{301}", "\u{E2}\u{301}"));
+            assert!(covered("a\u{302}\u{301}", "\u{E2}\u{1EA5}"));
+            // A second mark of the class with nothing to compose with stays.
+            assert!(!covered("a\u{301}\u{301}", "\u{E1}"));
+            assert!(covered("a\u{301}\u{301}", "\u{E1}\u{301}"));
+        }
+
+        #[test]
+        fn a_variation_selector_stays_out() {
+            let sources = AnalysisDataSources::new();
+            let mut cluster = cluster("\u{374}\u{FE0E}");
+            cluster.chars[1].contributes_to_shaping = false;
+            cluster.map_len = 1;
+            let mapped = |ch| ch == '\u{2B9}';
+            assert!(cluster.calculate_coverage(mapped, &sources).is_complete());
+        }
+
+        #[test]
+        fn space_and_hyphen_substitutes() {
+            for space in ['\u{A0}', '\u{2000}', '\u{2009}', '\u{200A}', '\u{202F}', '\u{205F}'] {
+                assert!(covered(space.encode_utf8(&mut [0; 4]), " "), "{space:?}");
+            }
+            assert!(covered("\u{2011}", "\u{2010}"));
+            assert!(!covered("\u{3000}", " "));
+            assert!(!covered("\u{2011}", "-"));
+        }
+    }
 
     #[test]
     fn ordering() {

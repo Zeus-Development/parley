@@ -51,6 +51,7 @@ Branch: viper/fontique-0.12.0
 | lazy-generic-families | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs`, `fontique/src/generic.rs` | `viper-text` `fontique_fork::generic_families_are_sorted_at_first_use` |
 | registry-deps | Viper-only; never offered | `Cargo.toml` (the workspace root) | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
 | substitute-coverage | fixed upstream in linebender/parley#1031 (ba986b0), unreleased: drop at the pin | `parley_engine/src/shape/cluster.rs` | `viper-text` `cluster_equivalence::space_and_hyphen_substitutes_stay_in_the_primary` |
+| cluster-equivalence | Viper's own; report pending (owner) | `parley_engine/src/shape/cluster.rs` | `viper-text` `cluster_equivalence::canonical_equivalents_stay_in_the_primary` |
 
 ## local-name-index
 
@@ -101,3 +102,29 @@ than handing it to a fallback face with other metrics. This is upstream's
 own change, linebender/parley#1031 (`ba986b0`, after 0.12.0), carried
 unchanged apart from 0.12.0's names (`contributes_to_shaping`, an `Fn`
 callback); it is dropped at the first release that has it.
+
+## cluster-equivalence
+
+`CharCluster::calculate_coverage` (`parley_engine/src/shape/cluster.rs`)
+tried the cluster as written and one pairwise normalization step (one
+character into two, two into one). Past those, a face now also covers a
+cluster when it maps every character of:
+
+- the cluster's full canonical decomposition (NFD: singleton and recursive
+  decompositions, clusters of any length, marks in canonical order); or
+- that decomposition recomposed mark by mark where the face maps each
+  composition, as the shaper recomposes it: a mark composes with the last
+  starter when no character between them blocks it (UAX #15) and the face
+  maps the composed character, else it stays. This is the cluster's NFC
+  whenever the face maps each step on the way to it; a face that maps only
+  the NFC (U+1E69 without U+1E63 for s U+0323 U+0307) would leave the shaper
+  drawing `.notdef`, so it does not cover the cluster.
+
+So a face keeps every cluster CSS Fonts 4's cluster matching counts as its
+own ("canonically equivalent sequences"), and no cluster the shaper would
+draw with `.notdef`. A character of the cluster as written keeps its flags
+in its equivalents, so a variation selector stays out of coverage. The NFD
+is computed once per cluster, and only when the face's coverage of the
+cluster as written and of the pairwise step is incomplete; the recomposition
+runs per face, only when the decomposition has a mark. The unit tests are
+`shape::cluster::tests::equivalents`.
