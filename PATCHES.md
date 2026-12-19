@@ -48,6 +48,7 @@ Branch: viper/fontique-0.12.0
 | local-name-index | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs` | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
 | lazy-generic-families | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs`, `fontique/src/generic.rs` | `viper-text` `fontique_fork::generic_families_are_sorted_at_first_use` |
 | registry-deps | Viper-only; never offered | `Cargo.toml` (the workspace root) | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
+| stable-file-ids | Viper's own; upstream candidate, report pending (owner, own words) | `fontique/src/source_cache.rs` | `viper-text` `fontique_fork::a_font_file_mapped_again_keeps_its_data_id` |
 
 ## local-name-index
 
@@ -83,3 +84,22 @@ crates.io uses too, and Viper takes only `fontique` from here: its
 members build against the published parlance as well. Viper's gate step
 `fontique-fork` fails when another package of this repository reaches its
 graph.
+
+## stable-file-ids
+
+`load_blob` (`fontique/src/source_cache.rs`) wrapped each mapping of a font
+file in a new `Blob`, with a new data id. A file whose last holder dropped
+it (a shared cache's entries are weak, and a `SourceCache` prunes its own)
+came back from the next query as new font data, so every cache keyed by
+blob id (Parley's and Viper's shaping data, a renderer's typefaces) missed
+and built the same face again, once per mapping. `load_blob` now keeps,
+per process, one entry per file: by the open file's device and inode on
+Unix (its path elsewhere), the length and modification time it was mapped
+at and the data id it was given. A later mapping of the same version gets
+that id back (`Blob::from_raw_parts`); a file rewritten in place has
+another length or modification time, so it gets a new id, which replaces
+its entry, and a file replaced by another has another inode, so another
+entry. The table holds no bytes, only a few words per file, never one
+entry per version, and its lock is taken only when a file is mapped, never
+on a cache hit. The mapping's lifetime is unchanged: it is released with
+its last holder, as before. The unit tests are `source_cache::tests`.
