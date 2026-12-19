@@ -50,6 +50,7 @@ Branch: viper/fontique-0.12.0
 | local-name-index | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs` | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
 | lazy-generic-families | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs`, `fontique/src/generic.rs` | `viper-text` `fontique_fork::generic_families_are_sorted_at_first_use` |
 | registry-deps | Viper-only; never offered | `Cargo.toml` (the workspace root) | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
+| substitute-coverage | fixed upstream in linebender/parley#1031 (ba986b0), unreleased: drop at the pin | `parley_engine/src/shape/cluster.rs` | `viper-text` `cluster_equivalence::space_and_hyphen_substitutes_stay_in_the_primary` |
 
 ## local-name-index
 
@@ -87,3 +88,16 @@ takes only `fontique` and `parley_engine` from here: its `Cargo.lock`
 changes only their source lines. The workspace's other members build
 against the published crates as well. Viper's gate step `fontique-fork`
 fails when another package of this repository reaches its graph.
+
+## substitute-coverage
+
+`CharCluster::calculate_coverage` (`parley_engine/src/shape/cluster.rs`):
+a no-break or fixed-width space (U+00A0, U+2000 to U+200A, U+202F, U+205F)
+counts as covered by a face that maps U+0020, and U+2011 (non-breaking
+hyphen) by a face that maps U+2010. harfrust already draws them with those
+glyphs, and the space's width by its type, once the face is chosen, so only
+the coverage decision changes: a face with U+0020 keeps such a space rather
+than handing it to a fallback face with other metrics. This is upstream's
+own change, linebender/parley#1031 (`ba986b0`, after 0.12.0), carried
+unchanged apart from 0.12.0's names (`contributes_to_shaping`, an `Fn`
+callback); it is dropped at the first release that has it.

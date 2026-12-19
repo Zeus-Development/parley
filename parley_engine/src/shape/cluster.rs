@@ -332,6 +332,10 @@ impl CharCluster {
     /// characters, or the characters of its normalized forms (see
     /// <https://www.unicode.org/reports/tr15/>).
     ///
+    // VIPER-PATCH(substitute-coverage): linebender/parley#1031 (ba986b0).
+    /// No-break or fixed-width spaces also counts as covered if `covers` returns `true` for the
+    /// regular space. The same holds for a non-breaking hyphen and hyphen.
+    ///
     /// Coverages are ordered by how much of the cluster they cover, see [`Coverage`]. Note
     /// [`Coverage::total`] may be different from the count of [`Self::chars`], and may also differ
     /// between subsequent calls due to returning the best coverage of either the original
@@ -535,7 +539,23 @@ impl<'a> Mapper<'a> {
     fn coverage(&self, covers: &impl Fn(char) -> bool) -> Coverage {
         let mut mapped: u8 = 0;
         for c in self.chars.iter() {
-            if c.contributes_to_shaping && covers(c.ch) {
+            // VIPER-PATCH(substitute-coverage): linebender/parley#1031 (ba986b0).
+            if c.contributes_to_shaping
+                && (covers(c.ch)
+                    // `harfrust` renders these with another character's glyph if the font lacks
+                    // the character.
+                    //
+                    // `harfrust` also shapes a missing ideographic space with a space glyph, but
+                    // it's preferable to have those come from an actual CJK font (which may not be
+                    // the first font in the stack).
+                    || match c.ch {
+                        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => {
+                            covers(' ')
+                        }
+                        '\u{2011}' => covers('\u{2010}'),
+                        _ => false,
+                    })
+            {
                 mapped = mapped.saturating_add(1);
             }
         }
