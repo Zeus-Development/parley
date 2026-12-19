@@ -832,12 +832,19 @@ mod tests {
         fn recomposition_reaches_nfc() {
             let sources = AnalysisDataSources::new();
             let text = "e\u{323}\u{302}";
-            let nfc: String = ComposingNormalizerBorrowed::new_nfc().normalize(text).into();
+            let nfc: String = ComposingNormalizerBorrowed::new_nfc()
+                .normalize(text)
+                .into();
             assert_eq!(nfc, "\u{1EC7}");
             let mut cluster = cluster(text);
             let mapped = |ch| "\u{1EB9}\u{1EC7}".contains(ch);
             assert!(cluster.calculate_coverage(mapped, &sources).is_complete());
-            let recomposed: String = cluster.equivalents.recomposed.iter().map(|c| c.ch).collect();
+            let recomposed: String = cluster
+                .equivalents
+                .recomposed
+                .iter()
+                .map(|c| c.ch)
+                .collect();
             assert_eq!(recomposed, nfc);
         }
 
@@ -865,7 +872,9 @@ mod tests {
 
         #[test]
         fn space_and_hyphen_substitutes() {
-            for space in ['\u{A0}', '\u{2000}', '\u{2009}', '\u{200A}', '\u{202F}', '\u{205F}'] {
+            for space in [
+                '\u{A0}', '\u{2000}', '\u{2009}', '\u{200A}', '\u{202F}', '\u{205F}',
+            ] {
                 assert!(covered(space.encode_utf8(&mut [0; 4]), " "), "{space:?}");
             }
             assert!(covered("\u{2011}", "\u{2010}"));
