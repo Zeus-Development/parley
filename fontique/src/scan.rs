@@ -161,7 +161,7 @@ fn scan_collection(
             .1;
         let table = &scanned_font.name_table;
         for record in table.name_record() {
-            if ZZ_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+            if !zz_index() {
                 break;
             }
             if !matches!(record.name_id(), NameId::FULL_NAME | NameId::POSTSCRIPT_NAME) {
@@ -355,14 +355,32 @@ fn english_or_first<'a>(names: &name::Name<'a>, id: NameId) -> Option<name::Name
     best_record.and_then(|record| record.string(names.string_data()).ok())
 }
 
-/// Scratch: leaves the name index out of a scan.
-pub static ZZ_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Scratch: 0 by the process, 1 with the name index, 2 without it.
+static ZZ: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Scratch: whether this scan notes the names: `ZZ7257_INDEX` (0 or 1), else not in a
+/// program whose folder's name ends in `-n` or `-m`.
+fn zz_index() -> bool {
+    let mut state = ZZ.load(core::sync::atomic::Ordering::Relaxed);
+    if state == 0 {
+        let off = match std::env::var("ZZ7257_INDEX") {
+            Ok(value) => value == "0",
+            Err(_) => std::env::current_exe().ok().is_some_and(|exe| {
+                let folder = exe.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str());
+                folder.is_some_and(|n| n.ends_with("-n") || n.ends_with("-m"))
+            }),
+        };
+        state = if off { 2 } else { 1 };
+        ZZ.store(state, core::sync::atomic::Ordering::Relaxed);
+    }
+    state == 1
+}
 
 /// Scratch: scans `paths` with or without the name index; the number of
 /// families and of index entries.
 #[cfg(feature = "std")]
 pub fn zz_scan(paths: &[std::path::PathBuf], index: bool) -> (usize, usize, usize) {
-    ZZ_OFF.store(!index, core::sync::atomic::Ordering::Relaxed);
+    ZZ.store(if index { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
     let scanned = ScannedCollection::from_paths(paths, 0);
     (scanned.families.len(), scanned.local_names.len(), scanned.local_names.capacity() * size_of::<LocalName>())
 }

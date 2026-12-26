@@ -70,6 +70,9 @@ impl SystemFonts {
     /// The faces one of whose full or PostScript names hashes as `name`
     /// does, from the names the scan read.
     pub(crate) fn local_fonts(&mut self, name: &str) -> Option<Vec<(FamilyId, crate::FontInfo)>> {
+        if self.local_names.is_empty() {
+            return None;
+        }
         let hash = scan::local_name_hash(name.chars());
         let start = self.local_names.partition_point(|entry| entry.hash < hash);
         let found = self.local_names[start..].iter().take_while(|entry| entry.hash == hash);
