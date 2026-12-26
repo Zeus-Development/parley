@@ -169,6 +169,16 @@ impl Collection {
         self.inner.local_fonts(name)
     }
 
+    /// How many names the scanned index holds (scratch).
+    #[doc(hidden)]
+    pub fn local_name_count(&self) -> usize {
+        #[cfg(all(feature = "system", target_vendor = "apple"))]
+        if let Some(system) = &self.inner.system {
+            return system.fonts.lock().unwrap().local_name_count();
+        }
+        0
+    }
+
     // VIPER-PATCH(lazy-generic-families)
     /// How many generic families of the system fonts have been sorted so
     /// far (fontconfig sorts each at its first use), for tests.
@@ -406,7 +416,7 @@ impl Inner {
     // VIPER-PATCH(local-name-index)
     /// Returns the system fonts `name` names ([`Collection::local_fonts`]).
     pub fn local_fonts(&mut self, name: &str) -> Option<Vec<(FamilyId, FontInfo)>> {
-        #[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd")))]
+        #[cfg(all(feature = "system", any(target_os = "linux", target_os = "freebsd", target_vendor = "apple")))]
         if let Some(system) = &self.system {
             return system.fonts.lock().unwrap().local_fonts(name);
         }

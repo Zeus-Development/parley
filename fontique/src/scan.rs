@@ -32,6 +32,31 @@ pub struct ScannedCollection {
     pub postscript_names: HashMap<String, FamilyId>,
     pub data_paths: SourcePathMap,
     pub families: HashMap<FamilyId, FamilyInfo>,
+    /// The faces by name hash ([`local_name_hash`]), sorted.
+    pub local_names: Vec<LocalName>,
+}
+
+/// One full or PostScript name of a scanned face: the name's hash, the
+/// face's family and its place there.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct LocalName {
+    pub hash: u64,
+    pub family: FamilyId,
+    pub font: u32,
+}
+
+/// The hash a full or PostScript name is indexed by: its UTF-8 bytes, ASCII
+/// letters lowercased (FNV-1a). Two names may share one, so a face found by
+/// it is checked by its own names.
+pub fn local_name_hash(name: impl Iterator<Item = char>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut buffer = [0; 4];
+    for c in name {
+        for byte in c.to_ascii_lowercase().encode_utf8(&mut buffer).bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 #[cfg(feature = "std")]
@@ -130,12 +155,28 @@ fn scan_collection(
         collection
             .postscript_names
             .insert(postscript_name.clone(), name.id());
-        families
+        let fonts = &mut families
             .entry(name.id())
             .or_insert_with(|| (name.clone(), SmallVec::default()))
-            .1
-            .push(font);
+            .1;
+        let table = &scanned_font.name_table;
+        for record in table.name_record() {
+            if !matches!(record.name_id(), NameId::FULL_NAME | NameId::POSTSCRIPT_NAME) {
+                continue;
+            }
+            if let Ok(text) = record.string(table.string_data()) {
+                collection.local_names.push(LocalName {
+                    hash: local_name_hash(text.chars()),
+                    family: name.id(),
+                    font: fonts.len() as u32,
+                });
+            }
+        }
+        fonts.push(font);
     });
+    collection.local_names.sort_unstable();
+    collection.local_names.dedup();
+    collection.local_names.shrink_to_fit();
     collection.families.extend(
         families
             .drain()
