@@ -161,6 +161,9 @@ fn scan_collection(
             .1;
         let table = &scanned_font.name_table;
         for record in table.name_record() {
+            if ZZ_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             if !matches!(record.name_id(), NameId::FULL_NAME | NameId::POSTSCRIPT_NAME) {
                 continue;
             }
@@ -350,4 +353,16 @@ fn english_or_first<'a>(names: &name::Name<'a>, id: NameId) -> Option<name::Name
         }
     }
     best_record.and_then(|record| record.string(names.string_data()).ok())
+}
+
+/// Scratch: leaves the name index out of a scan.
+pub static ZZ_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Scratch: scans `paths` with or without the name index; the number of
+/// families and of index entries.
+#[cfg(feature = "std")]
+pub fn zz_scan(paths: &[std::path::PathBuf], index: bool) -> (usize, usize, usize) {
+    ZZ_OFF.store(!index, core::sync::atomic::Ordering::Relaxed);
+    let scanned = ScannedCollection::from_paths(paths, 0);
+    (scanned.families.len(), scanned.local_names.len(), scanned.local_names.capacity() * size_of::<LocalName>())
 }
