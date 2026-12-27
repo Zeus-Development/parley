@@ -20,7 +20,10 @@ use read_fonts::{
 };
 use smallvec::SmallVec;
 #[cfg(feature = "std")]
-use {super::source::SourcePathMap, std::path::Path};
+use {
+    super::source::{SourceKind, SourcePathMap},
+    std::path::Path,
+};
 
 use alloc::vec::Vec;
 
@@ -78,55 +81,74 @@ pub fn scan_memory<'a>(buf: &'a [u8], mut f: impl FnMut(&ScannedFont<'a>)) {
     scan_memory_impl(buf, ScanMemoryPathType::default(), &mut f);
 }
 
+// VIPER-PATCH(scan-order)
 #[cfg(feature = "std")]
+/// A face a collection scan read: its font, its family names (the family's
+/// own first) and its PostScript name.
+struct ReadFace {
+    font: FontInfo,
+    names: Vec<String>,
+    postscript_name: String,
+}
+
+#[cfg(feature = "std")]
+impl ReadFace {
+    /// The face's file and its index there: what the scanned faces are
+    /// sorted by.
+    fn place(&self) -> (Option<&Path>, u32) {
+        let path = match self.font.source().kind() {
+            SourceKind::Path(path) => Some(&**path),
+            SourceKind::Memory(_) => None,
+        };
+        (path, self.font.index())
+    }
+}
+
+#[cfg(feature = "std")]
+/// Reads the files in the order given, then makes the families from their
+/// faces sorted by file and index: the families, their names and the order of
+/// their fonts are the same whatever order the caller has the files in
+/// (CoreText's come from a hash set). The faces are sorted, not the files, so
+/// that processes that scan at the same moment don't all read the same files
+/// in step.
 fn scan_collection(
     paths: impl IntoIterator<Item = impl AsRef<Path>>,
     max_depth: u32,
 ) -> ScannedCollection {
     let mut collection = ScannedCollection::default();
-    let mut families: HashMap<FamilyId, (FamilyName, SmallVec<[FontInfo; 4]>)> = HashMap::default();
-    let mut postscript_name = String::default();
-    let mut name_pool = vec![];
-    let mut names = vec![];
-    // VIPER-PATCH(scan-order): a caller may hand over its files in any order
-    // (CoreText's come from a hash set), and a family lists its fonts in the
-    // order they are scanned.
-    let mut paths: Vec<_> = paths.into_iter().collect();
-    paths.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    let mut faces = Vec::new();
+    let mut pool = vec![];
     scan_paths(paths, max_depth, |scanned_font| {
         let Some(path) = &scanned_font.path else {
             return;
         };
-        name_pool.append(&mut names);
-        postscript_name.clear();
-        if !all_names(
-            &scanned_font.name_table,
-            NameId::TYPOGRAPHIC_FAMILY_NAME,
-            &mut name_pool,
-            &mut names,
-        ) && !all_names(
-            &scanned_font.name_table,
-            NameId::FAMILY_NAME,
-            &mut name_pool,
-            &mut names,
-        ) {
+        let table = &scanned_font.name_table;
+        let mut names = vec![];
+        if !all_names(table, NameId::TYPOGRAPHIC_FAMILY_NAME, &mut pool, &mut names)
+            && !all_names(table, NameId::FAMILY_NAME, &mut pool, &mut names)
+        {
             return;
         }
-        let postscript_chars = scanned_font
-            .english_or_first_name(NameId::POSTSCRIPT_NAME)
-            .map(|name| name.chars());
-        if let Some(chars) = postscript_chars {
-            postscript_name.extend(chars);
-        } else {
+        let Some(postscript_name) = scanned_font.english_or_first_name(NameId::POSTSCRIPT_NAME)
+        else {
             return;
-        }
+        };
         let data = collection.data_paths.get_or_insert(path);
         let Some(font) = FontInfo::from_font_ref(&scanned_font.font, data, scanned_font.index)
         else {
             return;
         };
-        let [first_name, other_names @ ..] = names.as_slice() else {
-            return;
+        faces.push(ReadFace {
+            font,
+            names,
+            postscript_name: postscript_name.chars().collect(),
+        });
+    });
+    faces.sort_unstable_by(|a, b| a.place().cmp(&b.place()));
+    let mut families: HashMap<FamilyId, (FamilyName, SmallVec<[FontInfo; 4]>)> = HashMap::default();
+    for face in faces {
+        let [first_name, other_names @ ..] = face.names.as_slice() else {
+            continue;
         };
         let name = collection.family_names.get_or_insert(first_name);
         for other_name in other_names {
@@ -134,13 +156,13 @@ fn scan_collection(
         }
         collection
             .postscript_names
-            .insert(postscript_name.clone(), name.id());
+            .insert(face.postscript_name, name.id());
         families
             .entry(name.id())
             .or_insert_with(|| (name.clone(), SmallVec::default()))
             .1
-            .push(font);
-    });
+            .push(face.font);
+    }
     collection.families.extend(
         families
             .drain()
@@ -319,23 +341,65 @@ fn english_or_first<'a>(names: &name::Name<'a>, id: NameId) -> Option<name::Name
 // VIPER-PATCH(scan-order)
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use super::{FontInfo, ScannedCollection};
-    use crate::source::SourceKind;
+    use super::{ReadFace, ScannedCollection};
     use std::path::{Path, PathBuf};
+    use std::vec::Vec;
 
     const ROBOTO: &[u8] =
         include_bytes!("../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
 
-    /// The files of the one family `paths` hold, in the order it lists them.
-    fn listed(paths: &[PathBuf]) -> std::vec::Vec<PathBuf> {
-        let scanned = ScannedCollection::from_paths(paths, 0);
-        assert_eq!(scanned.families.len(), 1);
-        let family = scanned.families.values().next().unwrap();
-        let file = |font: &FontInfo| match font.source().kind() {
-            SourceKind::Path(path) => Path::to_path_buf(path),
-            SourceKind::Memory(_) => unreachable!("scanned from files"),
+    /// A font collection file whose two faces are both `font`'s: its header
+    /// names `font`'s table directory twice, and the directory's offsets,
+    /// counted from the start of the file, move by the header's length.
+    fn twice(font: &[u8]) -> Vec<u8> {
+        const HEADER: u32 = 20;
+        let mut file = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+        file.extend(HEADER.to_be_bytes());
+        file.extend(HEADER.to_be_bytes());
+        file.extend(font);
+        let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+        for table in 0..tables {
+            let at = HEADER as usize + 12 + table * 16 + 8;
+            let offset = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+            file[at..at + 4].copy_from_slice(&(offset + HEADER).to_be_bytes());
+        }
+        file
+    }
+
+    /// Writes `files` to a folder of their own and scans them in the order
+    /// given and the other way round: each time the fonts of their one family
+    /// as it lists them, by file name and index.
+    fn listed(test: &str, files: &[(&str, &[u8])]) -> [Vec<(PathBuf, u32)>; 2] {
+        let folder = std::env::temp_dir().join(std::format!(
+            "fontique-scan-order-{}-{test}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut paths = Vec::new();
+        for (name, bytes) in files {
+            paths.push(folder.join(name));
+            std::fs::write(paths.last().unwrap(), bytes).unwrap();
+        }
+        let scan = |paths: &[PathBuf]| {
+            let scanned = ScannedCollection::from_paths(paths, 0);
+            assert_eq!(scanned.families.len(), 1);
+            let family = scanned.families.values().next().unwrap();
+            let place = |font: &super::FontInfo| {
+                let face = ReadFace {
+                    font: font.clone(),
+                    names: Vec::new(),
+                    postscript_name: Default::default(),
+                };
+                let (path, index) = face.place();
+                (path.and_then(Path::file_name).unwrap().into(), index)
+            };
+            family.fonts().iter().map(place).collect()
         };
-        family.fonts().iter().map(file).collect()
+        let given = scan(&paths);
+        paths.reverse();
+        let reversed = scan(&paths);
+        std::fs::remove_dir_all(&folder).unwrap();
+        [given, reversed]
     }
 
     /// Two files whose faces have the same names: whichever order they are
@@ -343,20 +407,19 @@ mod tests {
     /// always the same one.
     #[test]
     fn faces_that_share_a_name_are_listed_in_one_order() {
-        let folder =
-            std::env::temp_dir().join(std::format!("fontique-scan-order-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let [first, second] = ["a.ttf", "b.ttf"].map(|name| folder.join(name));
-        for path in [&first, &second] {
-            std::fs::write(path, ROBOTO).unwrap();
+        for order in listed("files", &[("a.ttf", ROBOTO), ("b.ttf", ROBOTO)]) {
+            assert_eq!(order, [("a.ttf".into(), 0), ("b.ttf".into(), 0)]);
         }
-        let orders = [
-            listed(&[first.clone(), second.clone()]),
-            listed(&[second.clone(), first.clone()]),
-        ];
-        std::fs::remove_dir_all(&folder).unwrap();
-        for order in orders {
-            assert_eq!(order, [first.clone(), second.clone()]);
+    }
+
+    /// A collection file whose two faces share their names, beside a file
+    /// with the same names: the collection's faces are listed by index.
+    #[test]
+    fn a_collections_faces_that_share_a_name_are_listed_by_index() {
+        let both = twice(ROBOTO);
+        for order in listed("collection", &[("a.ttf", ROBOTO), ("b.ttc", &both)]) {
+            let faces = [("a.ttf".into(), 0), ("b.ttc".into(), 0), ("b.ttc".into(), 1)];
+            assert_eq!(order, faces);
         }
     }
 }
