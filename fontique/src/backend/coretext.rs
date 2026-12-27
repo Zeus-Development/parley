@@ -160,11 +160,6 @@ fn scan_system_fonts() -> Option<scan::ScannedCollection> {
         return None;
     }
 
-    if scan::zz_sorted() {
-        let mut paths: Vec<_> = paths.into_iter().collect();
-        paths.sort_unstable();
-        return Some(scan::ScannedCollection::from_paths(paths.iter(), 0));
-    }
     Some(scan::ScannedCollection::from_paths(paths.iter(), 0))
 }
 
