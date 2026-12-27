@@ -88,6 +88,11 @@ fn scan_collection(
     let mut postscript_name = String::default();
     let mut name_pool = vec![];
     let mut names = vec![];
+    // VIPER-PATCH(scan-order): a caller may hand over its files in any order
+    // (CoreText's come from a hash set), and a family lists its fonts in the
+    // order they are scanned.
+    let mut paths: Vec<_> = paths.into_iter().collect();
+    paths.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
     scan_paths(paths, max_depth, |scanned_font| {
         let Some(path) = &scanned_font.path else {
             return;
@@ -309,4 +314,49 @@ fn english_or_first<'a>(names: &name::Name<'a>, id: NameId) -> Option<name::Name
         }
     }
     best_record.and_then(|record| record.string(names.string_data()).ok())
+}
+
+// VIPER-PATCH(scan-order)
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::{FontInfo, ScannedCollection};
+    use crate::source::SourceKind;
+    use std::path::{Path, PathBuf};
+
+    const ROBOTO: &[u8] =
+        include_bytes!("../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
+
+    /// The files of the one family `paths` hold, in the order it lists them.
+    fn listed(paths: &[PathBuf]) -> std::vec::Vec<PathBuf> {
+        let scanned = ScannedCollection::from_paths(paths, 0);
+        assert_eq!(scanned.families.len(), 1);
+        let family = scanned.families.values().next().unwrap();
+        let file = |font: &FontInfo| match font.source().kind() {
+            SourceKind::Path(path) => Path::to_path_buf(path),
+            SourceKind::Memory(_) => unreachable!("scanned from files"),
+        };
+        family.fonts().iter().map(file).collect()
+    }
+
+    /// Two files whose faces have the same names: whichever order they are
+    /// given in, the family lists them alike, so its first face of a name is
+    /// always the same one.
+    #[test]
+    fn faces_that_share_a_name_are_listed_in_one_order() {
+        let folder =
+            std::env::temp_dir().join(std::format!("fontique-scan-order-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let [first, second] = ["a.ttf", "b.ttf"].map(|name| folder.join(name));
+        for path in [&first, &second] {
+            std::fs::write(path, ROBOTO).unwrap();
+        }
+        let orders = [
+            listed(&[first.clone(), second.clone()]),
+            listed(&[second.clone(), first.clone()]),
+        ];
+        std::fs::remove_dir_all(&folder).unwrap();
+        for order in orders {
+            assert_eq!(order, [first.clone(), second.clone()]);
+        }
+    }
 }
