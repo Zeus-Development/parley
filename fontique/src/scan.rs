@@ -44,8 +44,10 @@ impl ScannedCollection {
     /// Creates a new collection by scanning the given paths for
     /// font files.
     pub fn from_paths(paths: impl IntoIterator<Item = impl AsRef<Path>>, max_depth: u32) -> Self {
-        if zz_mode() == 0 {
-            return scan_collection_main(paths, max_depth);
+        match zz_mode() {
+            0 | 3 => return scan_collection_main(paths, max_depth),
+            4 => return scan_collection_flat(paths, max_depth),
+            _ => {}
         }
         scan_collection(paths, max_depth)
     }
@@ -508,6 +510,91 @@ fn scan_collection_main(
     collection.families.extend(
         families
             .drain()
+            .map(|(id, (name, mut fonts))| {
+                if zz_mode() == 3 {
+                    fonts.sort_unstable_by(|a, b| zz_place(a).cmp(&zz_place(b)));
+                }
+                (id, FamilyInfo::new(name, fonts))
+            }),
+    );
+    collection
+}
+
+#[cfg(feature = "std")]
+/// Scratch: as `scan_collection`, the names of all faces in one string.
+fn scan_collection_flat(
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    max_depth: u32,
+) -> ScannedCollection {
+    let mut collection = ScannedCollection::default();
+    let mut families: HashMap<FamilyId, (FamilyName, SmallVec<[FontInfo; 4]>)> = HashMap::default();
+    let mut postscript_name = String::default();
+    let mut name_pool = vec![];
+    let mut names = vec![];
+    let mut text = String::new();
+    let mut faces: Vec<(FontInfo, u32, u32)> = Vec::new();
+    scan_paths(paths, max_depth, |scanned_font| {
+        let Some(path) = &scanned_font.path else {
+            return;
+        };
+        name_pool.append(&mut names);
+        postscript_name.clear();
+        if !all_names(
+            &scanned_font.name_table,
+            NameId::TYPOGRAPHIC_FAMILY_NAME,
+            &mut name_pool,
+            &mut names,
+        ) && !all_names(
+            &scanned_font.name_table,
+            NameId::FAMILY_NAME,
+            &mut name_pool,
+            &mut names,
+        ) {
+            return;
+        }
+        let postscript_chars = scanned_font
+            .english_or_first_name(NameId::POSTSCRIPT_NAME)
+            .map(|name| name.chars());
+        if let Some(chars) = postscript_chars {
+            postscript_name.extend(chars);
+        } else {
+            return;
+        }
+        let data = collection.data_paths.get_or_insert(path);
+        let Some(font) = FontInfo::from_font_ref(&scanned_font.font, data, scanned_font.index)
+        else {
+            return;
+        };
+        let start = text.len() as u32;
+        for name in names.iter().chain([&postscript_name]) {
+            text.push_str(name);
+            text.push('\n');
+        }
+        faces.push((font, start, text.len() as u32));
+    });
+    faces.sort_unstable_by(|a, b| zz_place(&a.0).cmp(&zz_place(&b.0)));
+    for (font, start, end) in faces {
+        let mut lines = text[start as usize..end as usize].lines();
+        let postscript_name = lines.next_back().unwrap_or_default();
+        let Some(first_name) = lines.next() else {
+            continue;
+        };
+        let name = collection.family_names.get_or_insert(first_name);
+        for other_name in lines {
+            collection.family_names.add_alias(name.id(), other_name);
+        }
+        collection
+            .postscript_names
+            .insert(postscript_name.into(), name.id());
+        families
+            .entry(name.id())
+            .or_insert_with(|| (name.clone(), SmallVec::default()))
+            .1
+            .push(font);
+    }
+    collection.families.extend(
+        families
+            .drain()
             .map(|(id, (name, fonts))| (id, FamilyInfo::new(name, fonts))),
     );
     collection
@@ -559,4 +646,32 @@ pub fn zz_scan(paths: &[std::path::PathBuf], mode: u8) -> (usize, usize, usize) 
     ZZ.store(mode + 1, core::sync::atomic::Ordering::Relaxed);
     let scanned = ScannedCollection::from_paths(paths, 0);
     (scanned.families.len(), scanned.slim.len(), scanned.slim.capacity() * 8)
+}
+
+/// Scratch: a font's file and index.
+#[cfg(feature = "std")]
+fn zz_place(font: &FontInfo) -> (Option<&Path>, u32) {
+    let path = match font.source().kind() {
+        SourceKind::Path(path) => Some(&**path),
+        SourceKind::Memory(_) => None,
+    };
+    (path, font.index())
+}
+
+/// Scratch: what a scan answers: each family name with the family it leads to and that family's
+/// fonts in order; and the same with only the fonts of families in another order sorted away.
+#[cfg(feature = "std")]
+pub fn zz_answers(paths: &[std::path::PathBuf], mode: u8) -> std::collections::BTreeMap<String, (String, Vec<(std::path::PathBuf, u32)>)> {
+    ZZ.store(mode + 1, core::sync::atomic::Ordering::Relaxed);
+    let scanned = ScannedCollection::from_paths(paths, 0);
+    let mut out = std::collections::BTreeMap::new();
+    for name in scanned.family_names.iter() {
+        let family = &scanned.families[&name.id()];
+        let fonts = family.fonts().iter().map(|font| {
+            let (path, index) = zz_place(font);
+            (path.unwrap().to_path_buf(), index)
+        });
+        out.insert(name.name().to_lowercase().into(), (family.name().into(), fonts.collect()));
+    }
+    out
 }

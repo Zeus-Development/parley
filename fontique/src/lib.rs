@@ -50,7 +50,7 @@ mod impl_fontconfig;
 mod matching;
 mod scan;
 #[doc(hidden)]
-pub use scan::zz_scan;
+pub use scan::{zz_answers, zz_scan};
 mod script;
 mod source;
 
