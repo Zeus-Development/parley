@@ -88,6 +88,61 @@ impl FamilyNameMap {
         }
     }
 
+    // VIPER-PATCH(scan-order)
+    /// Whether `a` and `b` are one name to this map.
+    #[allow(unused)]
+    pub(crate) fn same(a: &str, b: &str) -> bool {
+        a == b || NameKey::from_str(a).data == NameKey::from_str(b).data
+    }
+
+    // VIPER-PATCH(scan-order)
+    /// Creates a family named `name`, to which no name leads yet.
+    #[allow(unused)]
+    pub(crate) fn insert_unled(&mut self, name: &str) -> FamilyId {
+        let name = FamilyName {
+            name: name.into(),
+            id: FamilyId::new(),
+        };
+        let id = name.id;
+        self.id_map.insert(id, name);
+        id
+    }
+
+    // VIPER-PATCH(scan-order)
+    /// Makes `name` lead to the family `id`, wherever it led before.
+    #[allow(unused)]
+    pub(crate) fn lead(&mut self, name: &str, id: FamilyId) {
+        if let Some(led) = self.name_map.get_mut(NameKey::from_str(name).as_bytes()) {
+            led.id = id;
+        }
+    }
+
+    // VIPER-PATCH(scan-order)
+    /// Spells the name of the family `id` as `name`, the same name to this
+    /// map.
+    #[allow(unused)]
+    pub(crate) fn respell(&mut self, id: FamilyId, name: &str) {
+        let name: Arc<str> = name.into();
+        if let Some(led) = self.name_map.get_mut(NameKey::from_str(&name).as_bytes()) {
+            led.name = name.clone();
+        }
+        if let Some(family) = self.id_map.get_mut(&id) {
+            family.name = name;
+        }
+    }
+
+    // VIPER-PATCH(scan-order)
+    /// Removes the family `from`; the names that led to it lead to `into`.
+    #[allow(unused)]
+    pub(crate) fn merge(&mut self, from: FamilyId, into: FamilyId) {
+        self.id_map.remove(&from);
+        for name in self.name_map.values_mut() {
+            if name.id == from {
+                name.id = into;
+            }
+        }
+    }
+
     /// Returns an iterator over all of the font family names, including aliases.
     pub fn iter(&self) -> impl Iterator<Item = &FamilyName> + Clone {
         self.name_map.values()

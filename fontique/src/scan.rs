@@ -20,7 +20,10 @@ use read_fonts::{
 };
 use smallvec::SmallVec;
 #[cfg(feature = "std")]
-use {super::source::SourcePathMap, std::path::Path};
+use {
+    super::source::{SourceKind, SourcePathMap},
+    std::path::Path,
+};
 
 use alloc::vec::Vec;
 
@@ -78,13 +81,162 @@ pub fn scan_memory<'a>(buf: &'a [u8], mut f: impl FnMut(&ScannedFont<'a>)) {
     scan_memory_impl(buf, ScanMemoryPathType::default(), &mut f);
 }
 
+// VIPER-PATCH(scan-order)
+/// A font's file and its index there. The lowest place decides whatever two
+/// scanned faces disagree on, so that the order the files are read in never
+/// does (CoreText's come from a hash set).
+#[cfg(feature = "std")]
+fn place(font: &FontInfo) -> (Option<&Path>, u32) {
+    let path = match font.source().kind() {
+        SourceKind::Path(path) => Some(&**path),
+        SourceKind::Memory(_) => None,
+    };
+    (path, font.index())
+}
+
+// VIPER-PATCH(scan-order)
+/// The families a scan is making, each with its name and fonts.
+#[cfg(feature = "std")]
+type Families = HashMap<FamilyId, (FamilyName, SmallVec<[FontInfo; 4]>)>;
+
+// VIPER-PATCH(scan-order)
+/// What the scanned faces disagree on, noted as it is met and settled once
+/// every face is known. Most font sets have none, and then nothing here
+/// allocates.
+#[cfg(feature = "std")]
+#[derive(Default)]
+struct Conflicts {
+    /// The names a family claims that led to another one when it did.
+    claims: Vec<(String, FamilyId)>,
+    /// The families whose name their files spell differently, each with its
+    /// lowest font so far and that font's spelling.
+    spellings: HashMap<FamilyId, (FontInfo, String)>,
+}
+
+#[cfg(feature = "std")]
+impl Conflicts {
+    /// The family whose own name is `name`, made if there is none. A name
+    /// that leads to another family, which lists it as one of its further
+    /// names, is claimed.
+    fn family(&mut self, names: &mut FamilyNameMap, name: &str) -> FamilyId {
+        let id = names.get_or_insert(name).id();
+        let owns = |id| {
+            let family = names.get_by_id(id);
+            family.is_some_and(|family| FamilyNameMap::same(family.name(), name))
+        };
+        if owns(id) {
+            return id;
+        }
+        let known = (self.claims.iter())
+            .find(|(claimed, id)| FamilyNameMap::same(claimed, name) && owns(*id));
+        if let Some((_, id)) = known {
+            return *id;
+        }
+        let id = names.insert_unled(name);
+        self.claims.push((name.into(), id));
+        id
+    }
+
+    /// Lets `name`, a further name of the family `id`, lead to it, or claims
+    /// it when it leads to another.
+    fn alias(&mut self, names: &mut FamilyNameMap, id: FamilyId, name: &str) {
+        let Some(led) = names.get(name).map(FamilyName::id) else {
+            names.add_alias(id, name);
+            return;
+        };
+        let known = |(claimed, by): &(String, FamilyId)| {
+            *by == id && FamilyNameMap::same(claimed, name)
+        };
+        if led != id && !self.claims.iter().any(known) {
+            self.claims.push((name.into(), id));
+        }
+    }
+
+    /// Notes how `font`, about to join `family`, spells its name.
+    fn spelling(
+        &mut self,
+        (name, fonts): &(FamilyName, SmallVec<[FontInfo; 4]>),
+        font: &FontInfo,
+        spelled: &str,
+    ) {
+        if let Some(lowest) = self.spellings.get_mut(&name.id()) {
+            if place(font) < place(&lowest.0) {
+                *lowest = (font.clone(), spelled.into());
+            }
+        } else if name.name() != spelled
+            && let Some(lowest) = fonts.iter().min_by(|a, b| place(a).cmp(&place(b)))
+        {
+            // Every font before this one spells it as the family does.
+            let lowest = if place(font) < place(lowest) {
+                (font.clone(), spelled.into())
+            } else {
+                (lowest.clone(), name.name().into())
+            };
+            self.spellings.insert(name.id(), lowest);
+        }
+    }
+
+    /// Settles each conflict for the lowest place: a family is spelled as its
+    /// lowest font spells it, and a name leads to the family with the lowest
+    /// font among those that claim it. A family that loses its own name joins
+    /// the one that has it.
+    fn settle(self, collection: &mut ScannedCollection, families: &mut Families) {
+        let names = &mut collection.family_names;
+        for (id, (_, spelled)) in &self.spellings {
+            names.respell(*id, spelled);
+        }
+        let lowest = |id: &FamilyId| {
+            let fonts = families.get(id).map(|(_, fonts)| fonts);
+            fonts.and_then(|fonts| fonts.iter().map(place).min())
+        };
+        let mut joined = Vec::new();
+        for (name, _) in &self.claims {
+            let claimants = (self.claims.iter())
+                .filter(|(claimed, _)| FamilyNameMap::same(claimed, name))
+                .map(|(_, id)| *id);
+            let led = names.get(name).map(FamilyName::id);
+            let claimants: SmallVec<[FamilyId; 4]> = claimants.chain(led).collect();
+            let Some(winner) = claimants.iter().copied().min_by_key(lowest) else {
+                continue;
+            };
+            names.lead(name, winner);
+            for id in claimants {
+                let own = names.get_by_id(id);
+                if id != winner
+                    && own.is_some_and(|own| FamilyNameMap::same(own.name(), name))
+                    && !joined.contains(&(id, winner))
+                {
+                    joined.push((id, winner));
+                }
+            }
+        }
+        // A family's winner has a lower font than it, so the highest family
+        // joins first and no family joins one that is gone.
+        joined.sort_unstable_by(|(a, _), (b, _)| lowest(b).cmp(&lowest(a)));
+        for (id, winner) in joined {
+            names.merge(id, winner);
+            for family in collection.postscript_names.values_mut() {
+                if *family == id {
+                    *family = winner;
+                }
+            }
+            if let Some((_, fonts)) = families.remove(&id)
+                && let Some((_, into)) = families.get_mut(&winner)
+            {
+                into.extend(fonts);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 fn scan_collection(
     paths: impl IntoIterator<Item = impl AsRef<Path>>,
     max_depth: u32,
 ) -> ScannedCollection {
     let mut collection = ScannedCollection::default();
-    let mut families: HashMap<FamilyId, (FamilyName, SmallVec<[FontInfo; 4]>)> = HashMap::default();
+    let mut families = Families::default();
+    let mut conflicts = Conflicts::default();
     let mut postscript_name = String::default();
     let mut name_pool = vec![];
     let mut names = vec![];
@@ -123,23 +275,35 @@ fn scan_collection(
         let [first_name, other_names @ ..] = names.as_slice() else {
             return;
         };
-        let name = collection.family_names.get_or_insert(first_name);
+        // VIPER-PATCH(scan-order)
+        let names = &mut collection.family_names;
+        let id = conflicts.family(names, first_name);
         for other_name in other_names {
-            collection.family_names.add_alias(name.id(), other_name);
+            conflicts.alias(names, id, other_name);
         }
         collection
             .postscript_names
-            .insert(postscript_name.clone(), name.id());
-        families
-            .entry(name.id())
-            .or_insert_with(|| (name.clone(), SmallVec::default()))
-            .1
-            .push(font);
+            .insert(postscript_name.clone(), id);
+        let Some(name) = names.get_by_id(id) else {
+            return;
+        };
+        let family = families
+            .entry(id)
+            .or_insert_with(|| (name.clone(), SmallVec::default()));
+        conflicts.spelling(family, &font, first_name);
+        family.1.push(font);
     });
+    // VIPER-PATCH(scan-order)
+    conflicts.settle(&mut collection, &mut families);
+    let names = &collection.family_names;
     collection.families.extend(
         families
             .drain()
-            .map(|(id, (name, fonts))| (id, FamilyInfo::new(name, fonts))),
+            .map(|(id, (name, mut fonts))| {
+                fonts.sort_unstable_by(|a, b| place(a).cmp(&place(b)));
+                let name = names.get_by_id(id).cloned().unwrap_or(name);
+                (id, FamilyInfo::new(name, fonts))
+            }),
     );
     collection
 }
@@ -309,4 +473,203 @@ fn english_or_first<'a>(names: &name::Name<'a>, id: NameId) -> Option<name::Name
         }
     }
     best_record.and_then(|record| record.string(names.string_data()).ok())
+}
+
+// VIPER-PATCH(scan-order)
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::{ScannedCollection, place};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::string::String;
+    use std::vec::Vec;
+
+    const ROBOTO: &[u8] =
+        include_bytes!("../../parley_dev/assets/fonts/roboto_fonts/Roboto-Regular.ttf");
+
+    /// Each name with the family it leads to and that family's fonts, by file
+    /// name and index, in the order it lists them.
+    type Answer = BTreeMap<String, (String, Vec<(String, u32)>)>;
+
+    /// `ROBOTO` with other family names (its own, then the further ones): a
+    /// new name table at the end of the file.
+    fn named(families: &[&str]) -> Vec<u8> {
+        let mut names = std::vec![(6_u16, 0x409_u16, "Test-Regular")];
+        let languages = [0x409, 0x411, 0x412, 0x804];
+        for (name, language) in families.iter().zip(languages) {
+            names.push((16, language, name));
+        }
+        let mut table = Vec::new();
+        let mut text = Vec::new();
+        for half in [0, names.len() as u16, 6 + 12 * names.len() as u16] {
+            table.extend(half.to_be_bytes());
+        }
+        for (id, language, name) in names {
+            let at = text.len() as u16;
+            text.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+            for half in [3, 1, language, id, text.len() as u16 - at, at] {
+                table.extend(half.to_be_bytes());
+            }
+        }
+        table.extend(text);
+        let mut file = ROBOTO.to_vec();
+        file.resize(file.len().next_multiple_of(4), 0);
+        let (offset, length) = (file.len() as u32, table.len() as u32);
+        let record = (12..).step_by(16).find(|at| &file[*at..*at + 4] == b"name");
+        let record = record.unwrap();
+        file[record + 8..record + 12].copy_from_slice(&offset.to_be_bytes());
+        file[record + 12..record + 16].copy_from_slice(&length.to_be_bytes());
+        file.extend(table);
+        file
+    }
+
+    /// A font collection file whose two faces are both `ROBOTO`'s: its header
+    /// names the table directory twice, and the directory's offsets, counted
+    /// from the start of the file, move by the header's length.
+    fn twice() -> Vec<u8> {
+        const HEADER: u32 = 20;
+        let mut file = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+        file.extend(HEADER.to_be_bytes());
+        file.extend(HEADER.to_be_bytes());
+        file.extend(ROBOTO);
+        for table in 0..usize::from(u16::from_be_bytes([ROBOTO[4], ROBOTO[5]])) {
+            let at = HEADER as usize + 12 + table * 16 + 8;
+            let offset = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+            file[at..at + 4].copy_from_slice(&(offset + HEADER).to_be_bytes());
+        }
+        file
+    }
+
+    /// Every order of `items`.
+    fn orders(items: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+        if items.is_empty() {
+            return std::vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for at in 0..items.len() {
+            let mut rest = items.to_vec();
+            let first = rest.remove(at);
+            for mut order in orders(&rest) {
+                order.insert(0, first.clone());
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    /// The one answer that scanning `files` gives in every order.
+    fn answer(test: &str, files: &[(&str, Vec<u8>)]) -> Answer {
+        let folder = std::env::temp_dir().join(std::format!(
+            "fontique-scan-order-{}-{test}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut paths = Vec::new();
+        for (name, bytes) in files {
+            paths.push(folder.join(name));
+            std::fs::write(paths.last().unwrap(), bytes).unwrap();
+        }
+        let scan = |paths: &Vec<PathBuf>| -> Answer {
+            let scanned = ScannedCollection::from_paths(paths, 0);
+            let families = &scanned.families;
+            let led = scanned.family_names.iter().map(|name| {
+                let family = &families[&name.id()];
+                let fonts = family.fonts().iter().map(|font| {
+                    let (path, index) = place(font);
+                    let file = path.unwrap().file_name().unwrap();
+                    (file.to_str().unwrap().into(), index)
+                });
+                (name.name().into(), (family.name().into(), fonts.collect()))
+            });
+            led.collect()
+        };
+        let mut answers: Vec<Answer> = orders(&paths).iter().map(scan).collect();
+        std::fs::remove_dir_all(&folder).unwrap();
+        answers.dedup();
+        assert_eq!(answers.len(), 1, "the file order decides: {answers:#?}");
+        answers.remove(0)
+    }
+
+    /// The family named `family` with its fonts, as an [`Answer`] has it.
+    fn family(family: &str, fonts: &[(&str, u32)]) -> (String, Vec<(String, u32)>) {
+        let fonts = fonts.iter().map(|(file, index)| ((*file).into(), *index));
+        (family.into(), fonts.collect())
+    }
+
+    #[test]
+    fn faces_that_share_a_name_are_listed_in_one_order() {
+        let files = [("a.ttf", ROBOTO.to_vec()), ("b.ttf", ROBOTO.to_vec())];
+        let answer = answer("files", &files);
+        assert_eq!(
+            answer["Roboto"],
+            family("Roboto", &[("a.ttf", 0), ("b.ttf", 0)])
+        );
+    }
+
+    #[test]
+    fn a_collections_faces_that_share_a_name_are_listed_by_index() {
+        let files = [("a.ttf", ROBOTO.to_vec()), ("b.ttc", twice())];
+        let answer = answer("collection", &files);
+        let fonts = [("a.ttf", 0), ("b.ttc", 0), ("b.ttc", 1)];
+        assert_eq!(answer["Roboto"], family("Roboto", &fonts));
+    }
+
+    #[test]
+    fn a_name_two_families_claim_leads_to_the_lowest() {
+        let files = [
+            ("a.ttf", named(&["One", "Shared"])),
+            ("b.ttf", named(&["Two", "Shared"])),
+        ];
+        let answer = answer("claimed", &files);
+        assert_eq!(answer["Shared"], family("One", &[("a.ttf", 0)]));
+        assert_eq!(answer["One"], answer["Shared"]);
+        assert_eq!(answer["Two"], family("Two", &[("b.ttf", 0)]));
+    }
+
+    #[test]
+    fn a_family_joins_a_lower_one_that_lists_its_name() {
+        let files = [("a.ttf", named(&["One", "Two"])), ("b.ttf", named(&["Two"]))];
+        let answer = answer("joined", &files);
+        assert_eq!(answer["Two"], family("One", &[("a.ttf", 0), ("b.ttf", 0)]));
+        assert_eq!(answer["One"], answer["Two"]);
+    }
+
+    #[test]
+    fn a_family_keeps_its_name_from_a_higher_one() {
+        let files = [("a.ttf", named(&["Two"])), ("b.ttf", named(&["One", "Two"]))];
+        let answer = answer("kept", &files);
+        assert_eq!(answer["Two"], family("Two", &[("a.ttf", 0)]));
+        assert_eq!(answer["One"], family("One", &[("b.ttf", 0)]));
+    }
+
+    #[test]
+    fn a_family_is_spelled_as_its_lowest_file_spells_it() {
+        let files = [
+            ("a.ttf", named(&["Mixed Case"])),
+            ("b.ttf", named(&["MIXED CASE"])),
+            ("c.ttf", named(&["mixed case"])),
+        ];
+        let answer = answer("spelled", &files);
+        let fonts = [("a.ttf", 0), ("b.ttf", 0), ("c.ttf", 0)];
+        let expected = [("Mixed Case".into(), family("Mixed Case", &fonts))];
+        assert_eq!(answer, expected.into());
+    }
+
+    /// Families that join families that join others, beside a claimed name
+    /// and two spellings, in all 120 orders.
+    #[test]
+    fn conflicts_that_lead_to_each_other_have_one_answer() {
+        let files = [
+            ("a.ttf", named(&["One", "Two"])),
+            ("b.ttf", named(&["Two", "Three", "Shared"])),
+            ("c.ttf", named(&["THREE", "Four"])),
+            ("d.ttf", named(&["Three", "Shared"])),
+            ("e.ttf", named(&["Four", "Shared"])),
+        ];
+        let answer = answer("chained", &files);
+        let fonts = ["a.ttf", "b.ttf", "c.ttf", "d.ttf", "e.ttf"].map(|file| (file, 0));
+        for led in answer.values() {
+            assert_eq!(*led, family("One", &fonts));
+        }
+    }
 }
