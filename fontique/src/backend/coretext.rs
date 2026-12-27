@@ -38,7 +38,7 @@ pub(crate) struct SystemFonts {
     pub(crate) name_map: Arc<FamilyNameMap>,
     pub(crate) generic_families: Arc<GenericFamilyMap>,
     family_map: HashMap<FamilyId, FamilyInfo>,
-    local_names: Vec<scan::LocalName>,
+    slim: Vec<u64>,
 }
 
 impl SystemFonts {
@@ -59,7 +59,7 @@ impl SystemFonts {
             name_map: Arc::new(name_map),
             generic_families: Arc::new(generic_families),
             family_map: scanned.families,
-            local_names: scanned.local_names,
+            slim: scanned.slim,
         }
     }
 
@@ -70,23 +70,24 @@ impl SystemFonts {
     /// The faces one of whose full or PostScript names hashes as `name`
     /// does, from the names the scan read.
     pub(crate) fn local_fonts(&mut self, name: &str) -> Option<Vec<(FamilyId, crate::FontInfo)>> {
-        if self.local_names.is_empty() {
+        if self.slim.is_empty() {
             return None;
         }
-        let hash = scan::local_name_hash(name.chars());
-        let start = self.local_names.partition_point(|entry| entry.hash < hash);
-        let found = self.local_names[start..].iter().take_while(|entry| entry.hash == hash);
+        let hash = scan::local_name_hash(name.chars()) >> 32;
+        let start = self.slim.partition_point(|entry| entry >> 32 < hash);
+        let found = self.slim[start..].iter().take_while(|entry| *entry >> 32 == hash);
         found
             .map(|entry| {
-                let font = self.family_map.get(&entry.family)?.fonts().get(entry.font as usize)?;
-                Some((entry.family, font.clone()))
+                let family = FamilyId::from_u64((entry & 0xffff_ffff) >> 12);
+                let font = self.family_map.get(&family)?.fonts().get((entry & 0xfff) as usize)?;
+                Some((family, font.clone()))
             })
             .collect()
     }
 
     /// How many names the index holds.
     pub(crate) fn local_name_count(&self) -> usize {
-        self.local_names.len()
+        self.slim.len()
     }
 
     pub(crate) fn fallback(&mut self, key: impl Into<FallbackKey>) -> Option<FamilyId> {
@@ -159,6 +160,11 @@ fn scan_system_fonts() -> Option<scan::ScannedCollection> {
         return None;
     }
 
+    if scan::zz_sorted() {
+        let mut paths: Vec<_> = paths.into_iter().collect();
+        paths.sort_unstable();
+        return Some(scan::ScannedCollection::from_paths(paths.iter(), 0));
+    }
     Some(scan::ScannedCollection::from_paths(paths.iter(), 0))
 }
 

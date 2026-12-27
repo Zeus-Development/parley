@@ -163,7 +163,7 @@ fn scan_collection(
             .1;
         let table = &scanned_font.name_table;
         for record in table.name_record() {
-            if !zz_index() {
+            if zz_mode() != 1 {
                 break;
             }
             if !matches!(record.name_id(), NameId::FULL_NAME | NameId::POSTSCRIPT_NAME) {
@@ -177,7 +177,7 @@ fn scan_collection(
                 });
             }
         }
-        if ZZ.load(core::sync::atomic::Ordering::Relaxed) == 3 {
+        if zz_mode() == 3 {
             let at = (name.id().to_u64() << 12) | fonts.len() as u64;
             let full = scanned_font.english_or_first_name(NameId::FULL_NAME);
             let full = full.map(|full| local_name_hash(full.chars()));
@@ -371,9 +371,10 @@ fn english_or_first<'a>(names: &name::Name<'a>, id: NameId) -> Option<name::Name
 /// Scratch: 0 by the process, 1 with the name index, 2 without it.
 static ZZ: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// Scratch: whether this scan notes the names: `ZZ7257_INDEX` (0 or 1), else not in a
-/// program whose folder's name ends in `-n` or `-m`.
-fn zz_index() -> bool {
+/// Scratch: how this scan notes the names (1 every name, 2 none, 3 the slim index) and, with 3,
+/// whether the files are sorted first: `ZZ7257_INDEX` (0 or 3), else none in a program whose
+/// folder's name ends in `-n` or `-m`.
+pub fn zz_mode() -> u8 {
     let mut state = ZZ.load(core::sync::atomic::Ordering::Relaxed);
     if state == 0 {
         let off = match std::env::var("ZZ7257_INDEX") {
@@ -383,10 +384,15 @@ fn zz_index() -> bool {
                 folder.is_some_and(|n| n.ends_with("-n") || n.ends_with("-m"))
             }),
         };
-        state = if off { 2 } else { 1 };
+        state = if off { 2 } else { 3 };
         ZZ.store(state, core::sync::atomic::Ordering::Relaxed);
     }
-    state == 1
+    state
+}
+
+/// Scratch: `ZZ7257_SORT` (0 or 1), else with the slim index.
+pub fn zz_sorted() -> bool {
+    std::env::var("ZZ7257_SORT").map_or_else(|_| zz_mode() == 3, |value| value == "1")
 }
 
 /// Scratch: scans `paths` with or without the name index; the number of

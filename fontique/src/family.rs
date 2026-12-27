@@ -24,6 +24,12 @@ impl FamilyId {
         Self(ID_COUNTER.fetch_add(1, Ordering::Relaxed).into())
     }
 
+    /// Scratch: the identifier of value `id`.
+    #[allow(dead_code)]
+    pub(crate) fn from_u64(id: u64) -> Self {
+        Self(id)
+    }
+
     /// Returns the underlying integer value.
     pub fn to_u64(self) -> u64 {
         self.0
