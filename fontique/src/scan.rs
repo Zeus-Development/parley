@@ -144,9 +144,8 @@ impl Conflicts {
             names.add_alias(id, name);
             return;
         };
-        let known = |(claimed, by): &(String, FamilyId)| {
-            *by == id && FamilyNameMap::same(claimed, name)
-        };
+        let known =
+            |(claimed, by): &(String, FamilyId)| *by == id && FamilyNameMap::same(claimed, name);
         if led != id && !self.claims.iter().any(known) {
             self.claims.push((name.into(), id));
         }
@@ -296,15 +295,13 @@ fn scan_collection(
     // VIPER-PATCH(scan-order)
     conflicts.settle(&mut collection, &mut families);
     let names = &collection.family_names;
-    collection.families.extend(
-        families
-            .drain()
-            .map(|(id, (name, mut fonts))| {
-                fonts.sort_unstable_by(|a, b| place(a).cmp(&place(b)));
-                let name = names.get_by_id(id).cloned().unwrap_or(name);
-                (id, FamilyInfo::new(name, fonts))
-            }),
-    );
+    collection
+        .families
+        .extend(families.drain().map(|(id, (name, mut fonts))| {
+            fonts.sort_unstable_by(|a, b| place(a).cmp(&place(b)));
+            let name = names.get_by_id(id).cloned().unwrap_or(name);
+            (id, FamilyInfo::new(name, fonts))
+        }));
     collection
 }
 
@@ -628,7 +625,10 @@ mod tests {
 
     #[test]
     fn a_family_joins_a_lower_one_that_lists_its_name() {
-        let files = [("a.ttf", named(&["One", "Two"])), ("b.ttf", named(&["Two"]))];
+        let files = [
+            ("a.ttf", named(&["One", "Two"])),
+            ("b.ttf", named(&["Two"])),
+        ];
         let answer = answer("joined", &files);
         assert_eq!(answer["Two"], family("One", &[("a.ttf", 0), ("b.ttf", 0)]));
         assert_eq!(answer["One"], answer["Two"]);
@@ -636,7 +636,10 @@ mod tests {
 
     #[test]
     fn a_family_keeps_its_name_from_a_higher_one() {
-        let files = [("a.ttf", named(&["Two"])), ("b.ttf", named(&["One", "Two"]))];
+        let files = [
+            ("a.ttf", named(&["Two"])),
+            ("b.ttf", named(&["One", "Two"])),
+        ];
         let answer = answer("kept", &files);
         assert_eq!(answer["Two"], family("Two", &[("a.ttf", 0)]));
         assert_eq!(answer["One"], family("One", &[("b.ttf", 0)]));
