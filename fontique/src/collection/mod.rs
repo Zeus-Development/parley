@@ -169,6 +169,29 @@ impl Collection {
         self.inner.local_fonts(name)
     }
 
+    // VIPER-PATCH(scan-order)
+    /// The families a scan of the font files `paths` makes, by name, each
+    /// with its fonts by file and index in the order it lists them, for
+    /// tests: only the backends that scan files (CoreText's and Android's)
+    /// make families this way.
+    #[doc(hidden)]
+    #[cfg(feature = "std")]
+    pub fn scanned_families(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Vec<(String, Vec<(std::path::PathBuf, u32)>)> {
+        let scanned = crate::scan::ScannedCollection::from_paths(paths, 0);
+        let families = scanned.families.values().map(|family| {
+            let fonts = family.fonts().iter().map(|font| {
+                let (path, index) = crate::scan::place(font);
+                (path.map(Path::to_path_buf).unwrap_or_default(), index)
+            });
+            (family.name().into(), fonts.collect())
+        });
+        let mut families: Vec<(String, Vec<_>)> = families.collect();
+        families.sort_unstable();
+        families
+    }
+
     // VIPER-PATCH(lazy-generic-families)
     /// How many generic families of the system fonts have been sorted so
     /// far (fontconfig sorts each at its first use), for tests.
