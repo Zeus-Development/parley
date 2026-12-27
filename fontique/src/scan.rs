@@ -124,8 +124,12 @@ fn scan_collection(
         };
         let table = &scanned_font.name_table;
         let mut names = vec![];
-        if !all_names(table, NameId::TYPOGRAPHIC_FAMILY_NAME, &mut pool, &mut names)
-            && !all_names(table, NameId::FAMILY_NAME, &mut pool, &mut names)
+        if !all_names(
+            table,
+            NameId::TYPOGRAPHIC_FAMILY_NAME,
+            &mut pool,
+            &mut names,
+        ) && !all_names(table, NameId::FAMILY_NAME, &mut pool, &mut names)
         {
             return;
         }
@@ -343,6 +347,7 @@ fn english_or_first<'a>(names: &name::Name<'a>, id: NameId) -> Option<name::Name
 mod tests {
     use super::{ReadFace, ScannedCollection};
     use std::path::{Path, PathBuf};
+    use std::string::String;
     use std::vec::Vec;
 
     const ROBOTO: &[u8] =
@@ -382,13 +387,13 @@ mod tests {
         }
         let scan = |paths: &[PathBuf]| {
             let scanned = ScannedCollection::from_paths(paths, 0);
-            assert_eq!(scanned.families.len(), 1);
+            assert_eq!(scanned.families.len(), 1, "one family");
             let family = scanned.families.values().next().unwrap();
             let place = |font: &super::FontInfo| {
                 let face = ReadFace {
                     font: font.clone(),
                     names: Vec::new(),
-                    postscript_name: Default::default(),
+                    postscript_name: String::new(),
                 };
                 let (path, index) = face.place();
                 (path.and_then(Path::file_name).unwrap().into(), index)
@@ -418,7 +423,11 @@ mod tests {
     fn a_collections_faces_that_share_a_name_are_listed_by_index() {
         let both = twice(ROBOTO);
         for order in listed("collection", &[("a.ttf", ROBOTO), ("b.ttc", &both)]) {
-            let faces = [("a.ttf".into(), 0), ("b.ttc".into(), 0), ("b.ttc".into(), 1)];
+            let faces = [
+                ("a.ttf".into(), 0),
+                ("b.ttc".into(), 0),
+                ("b.ttc".into(), 1),
+            ];
             assert_eq!(order, faces);
         }
     }
