@@ -34,6 +34,8 @@ pub struct ScannedCollection {
     pub families: HashMap<FamilyId, FamilyInfo>,
     /// The faces by name hash ([`local_name_hash`]), sorted.
     pub local_names: Vec<LocalName>,
+    /// Scratch: the slim index, a name's 32-bit hash above its face's family and place.
+    pub slim: Vec<u64>,
 }
 
 /// One full or PostScript name of a scanned face: the name's hash, the
@@ -175,8 +177,19 @@ fn scan_collection(
                 });
             }
         }
+        if ZZ.load(core::sync::atomic::Ordering::Relaxed) == 3 {
+            let at = (name.id().to_u64() << 12) | fonts.len() as u64;
+            let full = scanned_font.english_or_first_name(NameId::FULL_NAME);
+            let full = full.map(|full| local_name_hash(full.chars()));
+            for hash in full.into_iter().chain([local_name_hash(postscript_name.chars())]) {
+                collection.slim.push((hash >> 32) << 32 | at & 0xffff_ffff);
+            }
+        }
         fonts.push(font);
     });
+    collection.slim.sort_unstable();
+    collection.slim.dedup();
+    collection.slim.shrink_to_fit();
     collection.local_names.sort_unstable();
     collection.local_names.dedup();
     collection.local_names.shrink_to_fit();
@@ -379,8 +392,8 @@ fn zz_index() -> bool {
 /// Scratch: scans `paths` with or without the name index; the number of
 /// families and of index entries.
 #[cfg(feature = "std")]
-pub fn zz_scan(paths: &[std::path::PathBuf], index: bool) -> (usize, usize, usize) {
-    ZZ.store(if index { 1 } else { 2 }, core::sync::atomic::Ordering::Relaxed);
+pub fn zz_scan(paths: &[std::path::PathBuf], state: u8) -> (usize, usize, usize) {
+    ZZ.store(state, core::sync::atomic::Ordering::Relaxed);
     let scanned = ScannedCollection::from_paths(paths, 0);
-    (scanned.families.len(), scanned.local_names.len(), scanned.local_names.capacity() * size_of::<LocalName>())
+    (scanned.families.len(), scanned.local_names.len() + scanned.slim.len(), scanned.local_names.capacity() * size_of::<LocalName>() + scanned.slim.capacity() * 8)
 }
