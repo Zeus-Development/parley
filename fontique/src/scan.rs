@@ -86,7 +86,7 @@ pub fn scan_memory<'a>(buf: &'a [u8], mut f: impl FnMut(&ScannedFont<'a>)) {
 /// scanned faces disagree on, so that the order the files are read in never
 /// does (CoreText's come from a hash set).
 #[cfg(feature = "std")]
-fn place(font: &FontInfo) -> (Option<&Path>, u32) {
+pub(crate) fn place(font: &FontInfo) -> (Option<&Path>, u32) {
     let path = match font.source().kind() {
         SourceKind::Path(path) => Some(&**path),
         SourceKind::Memory(_) => None,

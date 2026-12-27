@@ -49,6 +49,7 @@ Branch: viper/fontique-0.12.0
 | lazy-generic-families | Viper's own; report pending (owner, own words) | `fontique/src/backend/fontconfig.rs`, `fontique/src/collection/mod.rs`, `fontique/src/generic.rs` | `viper-text` `fontique_fork::generic_families_are_sorted_at_first_use` |
 | registry-deps | Viper-only; never offered | `Cargo.toml` (the workspace root) | `viper-text` `fontique_fork::every_face_is_found_by_its_names_through_the_index` |
 | stable-file-ids | Viper's own; upstream candidate, report pending (owner, own words) | `fontique/src/source_cache.rs` | `viper-text` `fontique_fork::a_font_file_mapped_again_keeps_its_data_id` |
+| scan-order | Viper's own; upstream candidate, report pending (owner, own words) | `fontique/src/scan.rs`, `fontique/src/family_name.rs`, `fontique/src/collection/mod.rs` (the test hook `Collection::scanned_families`) | `viper-text` `fontique_fork::scanned_faces_are_listed_in_one_order` |
 
 ## local-name-index
 
@@ -103,3 +104,34 @@ entry. The table holds no bytes, only a few words per file, never one
 entry per version, and its lock is taken only when a file is mapped, never
 on a cache hit. The mapping's lifetime is unchanged: it is released with
 its last holder, as before. The unit tests are `source_cache::tests`.
+
+## scan-order
+
+The backends that scan font files (`ScannedCollection`,
+`fontique/src/scan.rs`: CoreText's and Android's) made their families in the
+order the files came in, and CoreText's come from a hash set, so in another
+order in each process. A family listed its fonts in that order, and a caller
+that takes a family's first font of a name got one or another: on macOS
+26.7.1 two faces have the full name `.SF Compact`, and each answered about
+half of the processes. Now the order decides nothing. The files are still
+read in the order given, which keeps processes that scan at the same moment
+from reading the same files in step, and then:
+
+- a family lists its fonts by file path and index in the file;
+- a family's name is spelled as its lowest font by path and index spells it,
+  when its files differ;
+- a name two families claim leads to the one with the lowest font. A family
+  that so loses its own name joins the family that has it, so its fonts are
+  still found by it.
+
+The scan notes the last two where it meets them and settles them once every
+font is known, so a font set without such a conflict allocates what it did
+before. The order can still decide how a family's further names are spelled
+when files differ in case. Only `Collection::family_names` shows that, and
+it isn't part of what Viper Basic gives: Viper only counts those names, in
+tests. The unit tests are `scan::tests`, each over every order of its files.
+
+`Collection::scanned_families` (hidden) is for tests alone: it scans the
+files given and returns the families with their fonts, on every platform, so
+Viper's proof runs on Linux, whose fontconfig backend scans no files. No
+product code calls it.
